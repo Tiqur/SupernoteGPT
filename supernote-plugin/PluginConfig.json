@@ -3,8 +3,8 @@
   "pluginID": "supernotegpt0001",
   "pluginKey": "supernote-gpt-plugin",
   "iconPath": "",
-  "versionCode": "13",
-  "versionName": "1.0.12",
+  "versionCode": "14",
+  "versionName": "1.0.13",
   "jsMainPath": "index",
   "desc": "Send handwritten questions to ChatGPT Web via the relay.",
   "uses-permissions": ["plugin.permission.INTERNET", "plugin.permission.FILE:READ", "plugin.permission.FILE:WRITE"]

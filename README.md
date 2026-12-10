@@ -61,6 +61,8 @@ curl -X POST "https://supernote-gpt-relay.<your-subdomain>.workers.dev/send?room
 3. Install the `.snplg` via **Settings → Apps → Plugins → Add Plugin**.
 4. Open a Note, select handwriting with the lasso, then tap **Send to GPT**. A brief toast reports the relay result. Check **Latest capture** for the image preview and **Send history** for the latest 30 attempts in that tab. Enable **Dry run** to check without submitting to ChatGPT.
 
+To attach just the current page, tap **Attach Page** in the NOTE toolbar (no lasso needed). With the browser connected and Dry run off, the current page is added to the open ChatGPT draft without adding text, attaching queued pages, or clicking Send. You decide when to submit it.
+
 **Include edited pages** is optional. Open the plugin's settings and use the switch for the current session, or set `"includeEditedPages": true` in the Manta config. The first lasso send records a baseline for that notebook. Later sends compare saved page elements and queue up to six changed pages from the same notebook alongside the lasso capture; remaining changes are considered on the next send. Baselines reset when the plugin process restarts. No capture or scan runs on ordinary writing or page turns. Keep the browser connected while sending.
 
 ### Verify an edited-page send

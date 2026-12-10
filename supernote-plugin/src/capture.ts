@@ -134,7 +134,7 @@ async function readPageFingerprints(filePath: string): Promise<Map<number, strin
 
 export async function captureAndSendToRelay(
   config: RelayConfig,
-  selection: object,
+  selection: object | null,
   progress: (stage: string) => void
 ): Promise<SendResult> {
   const startedAt = Date.now();
@@ -153,9 +153,12 @@ export async function captureAndSendToRelay(
   }
 
   const { filePath, pageIndex } = await getActivePage();
-  const size = await PluginFileAPI.getPageSize(filePath, pageIndex) as SdkResult<{ width: number; height: number }>;
-  if (!size?.success || !size.result) throw new Error('Could not read page dimensions.');
-  const bbox = normalizeSelection(selection, size.result.width, size.result.height);
+  let bbox: NormalizedRect | null = null;
+  if (selection) {
+    const size = await PluginFileAPI.getPageSize(filePath, pageIndex) as SdkResult<{ width: number; height: number }>;
+    if (!size?.success || !size.result) throw new Error('Could not read page dimensions.');
+    bbox = normalizeSelection(selection, size.result.width, size.result.height);
+  }
   if (filePath.toLowerCase().endsWith('.note')) {
     progress('Saving page');
     const saved = await PluginNoteAPI.saveCurrentNote() as SdkResult<boolean>;
@@ -169,7 +172,7 @@ export async function captureAndSendToRelay(
   let nextBaseline: Map<number, string> | undefined;
   let contextNote = ' · edited pages off';
   let timingNote = '';
-  if (config.includeEditedPages) {
+  if (selection && config.includeEditedPages) {
     try {
       const scanStarted = Date.now();
       const latest = await readPageFingerprints(filePath);
@@ -226,13 +229,13 @@ export async function captureAndSendToRelay(
       Authorization: `Bearer ${config.token}`,
     },
     body: JSON.stringify({
-      type: 'ask',
+      type: selection ? 'ask' : 'attach',
       pageKey: pageKey(filePath),
       seq,
       pageNum,
       noteName: basename(filePath),
       bbox,
-      prompt: config.prompt,
+      prompt: selection ? config.prompt : undefined,
       mimeType: 'image/png',
       pagePngBase64,
     }),
@@ -254,7 +257,9 @@ export async function captureAndSendToRelay(
     elapsedMs: Date.now() - startedAt,
     pageNum,
     noteName: basename(filePath),
-    message: (delivered > 0 ? 'Selection sent to browser' : 'Selection queued on relay') + contextNote + timingNote,
+    message: selection
+      ? (delivered > 0 ? 'Selection sent to browser' : 'Selection queued on relay') + contextNote + timingNote
+      : (delivered > 0 ? 'Page sent to browser for attachment' : 'Page queued for attachment'),
   };
 }
 

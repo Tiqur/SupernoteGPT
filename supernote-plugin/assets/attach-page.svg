@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <path id="strand" d="M17 18v-4a10 10 0 0 1 16-8l9 6v12l-8 5"/>
+  </defs>
+  <g fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#strand"/><use href="#strand" transform="rotate(60 27 25)"/>
+    <use href="#strand" transform="rotate(120 27 25)"/><use href="#strand" transform="rotate(180 27 25)"/>
+    <use href="#strand" transform="rotate(240 27 25)"/><use href="#strand" transform="rotate(300 27 25)"/>
+  </g>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m42 47 10-10a5 5 0 0 1 7 7L46 57a7 7 0 0 1-10-10l13-13m5 7L43 52" stroke="#fff" stroke-width="8"/>
+    <path d="m42 47 10-10a5 5 0 0 1 7 7L46 57a7 7 0 0 1-10-10l13-13m5 7L43 52" stroke="#000" stroke-width="3.5"/>
+  </g>
+</svg>

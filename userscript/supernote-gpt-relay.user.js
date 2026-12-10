@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SupernoteGPT Relay (No Screen Mirroring)
 // @namespace    https://supernotegpt.local
-// @version      2.6.2
+// @version      2.7.0
 // @description  Receives lossless 300 PPI Supernote Manta captures over WebSocket from your Cloudflare Relay and auto-submits them to ChatGPT Web.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -93,7 +93,7 @@
   }
 
   function receiveRelayMessage(msg) {
-    if (msg?.type === 'ask') return void handleIncomingAsk(msg);
+    if (msg?.type === 'ask' || msg?.type === 'attach') return void handleIncomingAsk(msg);
     if (msg?.type !== 'page' || typeof msg.pagePngBase64 !== 'string' || !msg.pagePngBase64) return;
     const key = pageId(msg);
     const encoded = msg.pagePngBase64;
@@ -281,6 +281,7 @@
   // ---------------------------------------------------------------------------
   async function handleIncomingAsk(msg, batchOnly = false) {
     if (batchOnly ? !queuedPages.size : !msg?.pagePngBase64) return;
+    const attachOnly = !batchOnly && msg.type === 'attach';
     const entry = {
       time: new Date().toLocaleTimeString(),
       label: batchOnly ? 'Queued pages' : `${msg.noteName || 'Note'} · p. ${msg.pageNum ?? '?'}`,
@@ -306,7 +307,7 @@
       const eraserCapture = !batchOnly && msg.eraserCapture === true;
       let cropNote = eraserCapture ? ' · No pre-erase image' : '';
 
-      if (!batchOnly && msg.bbox && typeof msg.bbox.left === 'number' && (!eraserCapture || msg.preErasePngBase64)) {
+      if (!attachOnly && !batchOnly && msg.bbox && typeof msg.bbox.left === 'number' && (!eraserCapture || msg.preErasePngBase64)) {
         try {
           const source = eraserCapture ? base64ToBlob(msg.preErasePngBase64) : pageBlob;
           const crop = await cropAndLabelQuestion(source, msg.bbox, eraserCapture ? pageBlob : null);
@@ -351,7 +352,7 @@
         return;
       }
 
-      const promptText = batchOnly || !cropBlob ? '' : msg.prompt || customPrompt || DEFAULT_PROMPT;
+      const promptText = attachOnly || batchOnly || !cropBlob ? '' : msg.prompt || customPrompt || DEFAULT_PROMPT;
       if (promptText && !getDraftText(composer)) {
         setComposerText(composer, promptText);
       }
@@ -366,7 +367,7 @@
       }
       const currentKey = pageBlob && (includeFullPage || !cropBlob) ? pageId(msg) : null;
       const coveredPage = queuedPages.get(currentKey);
-      const batch = [...queuedPages].filter(([key]) => key !== currentKey).slice(0, 8 - dt.files.length);
+      const batch = attachOnly ? [] : [...queuedPages].filter(([key]) => key !== currentKey).slice(0, 8 - dt.files.length);
       for (const [, page] of batch) {
         dt.items.add(new File([page.blob], `supernote-${nonce}-context-${dt.files.length + 1}.png`, { type: 'image/png' }));
       }
@@ -390,11 +391,12 @@
       const sendBtn = await waitForCondition(() => {
         if (ui.dryRun.checked) return 'dry-run';
         if (location.pathname + location.search !== route || findComposer() !== composer || !composer.isConnected || getDraftText(composer) !== expectedDraft) return 'changed';
-        const btn = findSendButton(form);
         const freshImages = new Set([...form.querySelectorAll('img')]
           .filter((img) => img.complete && img.naturalWidth > 0)
           .map((img) => img.currentSrc || img.src)
           .filter((src) => /^(blob:|data:image\/|https:\/\/)/.test(src) && !initialSources.has(src)));
+        if (attachOnly) return freshImages.size >= dt.files.length ? 'attached' : null;
+        const btn = findSendButton(form);
         if (!isEnabled(btn) || freshImages.size < dt.files.length) {
           readySince = 0;
           return null;
@@ -402,6 +404,12 @@
         readySince ||= Date.now();
         return Date.now() - readySince >= 700 ? btn : null;
       }, 45000);
+
+      if (attachOnly) {
+        if (sendBtn === 'attached') report('Page attached to the draft. Nothing sent.', 'ok', 'Attached');
+        else report('Could not confirm the attachment. Check the draft. Nothing sent.', 'err', 'Attachment unconfirmed');
+        return;
+      }
 
       if (sendBtn === 'dry-run' || ui.dryRun.checked) {
         report('Dry run enabled during upload. Draft attachments were not submitted.', 'ok', 'Dry run');
@@ -662,7 +670,7 @@
     <div class="wrap">
       <div class="drawer" id="drawer">
         <div class="title">
-          <span>SupernoteGPT Relay v2.6.2</span>
+          <span>SupernoteGPT Relay v2.7</span>
         </div>
         <div class="status" id="statusText" role="status">Not configured</div>
         <label>Cloudflare Relay URL</label>
