@@ -1,0 +1,24 @@
+{
+  "name": "supernote-gpt-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Supernote Manta plugin: toolbar toggle + 1-motion eraser-circle to bottom-right corner -> lossless PNG relay to ChatGPT Web + Sent confirmation modal.",
+  "scripts": {
+    "build": "bash build-plugin.sh",
+    "test:gesture": "node --test tests/gesture.test.mjs"
+  },
+  "dependencies": {
+    "react": "19.0.0",
+    "react-native": "0.79.2",
+    "sn-plugin-lib": "0.1.65"
+  },
+  "devDependencies": {
+    "@babel/core": "7.28.5",
+    "@react-native-community/cli": "18.0.0",
+    "@react-native-community/cli-platform-android": "18.0.0",
+    "@react-native/babel-preset": "0.79.2",
+    "@react-native/metro-config": "0.79.2",
+    "@types/react": "19.0.0",
+    "typescript": "5.8.3"
+  }
+}

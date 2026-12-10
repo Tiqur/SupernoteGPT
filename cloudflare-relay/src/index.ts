@@ -1,0 +1,257 @@
+/**
+ * SupernoteGPT Cloudflare Relay (Worker + Durable Object)
+ *
+ * - Runs on Cloudflare Workers Free plan (SQLite-backed Durable Object + WebSocket Hibernation API).
+ * - Zero disk persistence: PNG payloads live in RAM only during delivery (max 15s reconnect buffer).
+ * - Both Supernote Manta and ChatGPT Web (iPad/PC) connect outbound over HTTPS/WSS port 443,
+ *   bypassing campus/cafe Wi-Fi client isolation.
+ *
+ * Secret setup (recommended):
+ *   npx wrangler secret put RELAY_TOKEN
+ */
+
+export interface Env {
+  RELAY_ROOM: DurableObjectNamespace;
+  RELAY_TOKEN?: string;
+}
+
+interface PendingPayload {
+  raw: string;
+  expiresAt: number;
+}
+
+const MAX_PAYLOAD_BYTES = 12 * 1024 * 1024; // 12 MB safety cap
+const RECONNECT_BUFFER_MS = 15_000;
+
+function corsHeaders(): Record<string, string> {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Relay-Token',
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...corsHeaders() },
+  });
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function extractToken(request: Request, url: URL): string {
+  const auth = request.headers.get('Authorization') || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  const headerTok = request.headers.get('X-Relay-Token');
+  if (headerTok) return headerTok.trim();
+  return (url.searchParams.get('token') || '').trim();
+}
+
+function isAuthorized(request: Request, url: URL, env: Env): boolean {
+  const expected = (env.RELAY_TOKEN || '').trim();
+  if (!expected) return false; // Fail closed if secret is not configured
+  const provided = extractToken(request, url);
+  return Boolean(provided) && constantTimeEqual(provided, expected);
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+
+    const url = new URL(request.url);
+
+    if (url.pathname === '/health') {
+      return jsonResponse({ ok: true, service: 'supernote-gpt-relay', configured: Boolean(env.RELAY_TOKEN) });
+    }
+
+    if (!isAuthorized(request, url, env)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized: invalid or missing RELAY_TOKEN.' }, 401);
+    }
+
+    const room = (url.searchParams.get('room') || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'default';
+    const id = env.RELAY_ROOM.idFromName(room);
+    const stub = env.RELAY_ROOM.get(id);
+    return stub.fetch(request);
+  },
+};
+
+export class RelayRoom {
+  private ctx: DurableObjectState;
+  private pending: PendingPayload | null = null;
+  private pendingPages = new Map<string, PendingPayload>();
+
+  private prunePages(): void {
+    for (const [key, page] of this.pendingPages) {
+      if (page.expiresAt <= Date.now()) this.pendingPages.delete(key);
+    }
+  }
+
+  constructor(ctx: DurableObjectState) {
+    this.ctx = ctx;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/poll' && request.method === 'POST') {
+      this.prunePages();
+      const first = this.pendingPages.entries().next().value;
+      let pending: PendingPayload | null = null;
+      if (first) {
+        this.pendingPages.delete(first[0]);
+        pending = first[1];
+      } else {
+        pending = this.pending;
+        this.pending = null;
+      }
+      const headers = { 'Cache-Control': 'no-store' };
+      if (!pending || pending.expiresAt <= Date.now()) {
+        return new Response(null, { status: 204, headers });
+      }
+      return new Response(pending.raw, {
+        headers: { ...headers, 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.pathname === '/ws') {
+      if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') {
+        return jsonResponse({ ok: false, error: 'Expected WebSocket upgrade.' }, 426);
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+
+      // Hibernation API: idle browser sockets consume 0 duration billing
+      this.ctx.acceptWebSocket(server, ['chatgpt']);
+      this.prunePages();
+      for (const [key, page] of this.pendingPages) {
+        try { server.send(page.raw); this.pendingPages.delete(key); } catch { break; }
+      }
+
+      // Flush a briefly buffered ask if the iPad/laptop was mid-reconnect
+      if (this.pending && Date.now() < this.pending.expiresAt) {
+        try {
+          server.send(this.pending.raw);
+          this.pending = null;
+        } catch {
+          // Leave pending for next socket
+        }
+      } else {
+        this.pending = null;
+      }
+
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (url.pathname === '/send' && request.method === 'POST') {
+      const contentLen = Number(request.headers.get('Content-Length') || 0);
+      if (contentLen > MAX_PAYLOAD_BYTES) {
+        return jsonResponse({ ok: false, error: 'Payload too large (max 12 MB).' }, 413);
+      }
+
+      const raw = await request.text();
+      if (!raw || raw.length > MAX_PAYLOAD_BYTES) {
+        return jsonResponse({ ok: false, error: 'Empty or oversized payload.' }, 400);
+      }
+
+      // Basic JSON sanity check without mutating payload
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        return jsonResponse({ ok: false, error: 'Body must be valid JSON.' }, 400);
+      }
+
+      const envelope = JSON.stringify({
+        type: parsed.type || 'ask',
+        seq: parsed.seq ?? Date.now(),
+        ts: Date.now(),
+        pageNum: parsed.pageNum ?? null,
+        noteName: parsed.noteName ?? null,
+        pageKey: typeof parsed.pageKey === 'string' ? parsed.pageKey.slice(0, 80) : null,
+        bbox: parsed.bbox ?? null,
+        prompt: parsed.prompt ?? null,
+        mimeType: parsed.mimeType || 'image/png',
+        pagePngBase64: parsed.pagePngBase64 || null,
+        eraserCapture: parsed.eraserCapture === true,
+        preErasePngBase64: typeof parsed.preErasePngBase64 === 'string' ? parsed.preErasePngBase64 : undefined,
+      });
+
+      const sockets = this.ctx.getWebSockets('chatgpt');
+      let delivered = 0;
+
+      for (const ws of sockets) {
+        try {
+          ws.send(envelope);
+          delivered++;
+        } catch {
+          try { ws.close(1011, 'Send failed'); } catch { /* ignore */ }
+        }
+      }
+
+      if (delivered === 0) {
+        if (parsed.type === 'page') {
+          this.prunePages();
+          const key = JSON.stringify([String(parsed.pageKey ?? parsed.noteName).slice(0, 160), parsed.pageNum]);
+          if (!this.pendingPages.has(key) && this.pendingPages.size >= 8) {
+            return jsonResponse({ ok: false, error: 'Page queue full; keep the browser connected.' }, 429);
+          }
+          this.pendingPages.set(key, { raw: envelope, expiresAt: Date.now() + 60_000 });
+          return jsonResponse({ ok: true, delivered: 0, queued: true }, 202);
+        }
+        // Hold briefly in RAM in case iPad Safari is waking up and reconnecting
+        this.pending = { raw: envelope, expiresAt: Date.now() + RECONNECT_BUFFER_MS };
+        return jsonResponse({
+          ok: true,
+          delivered: 0,
+          queued: true,
+          message: 'No ChatGPT tab connected yet; buffered for 15s.',
+        }, 202);
+      }
+
+      if (parsed.type !== 'page') this.pending = null;
+      return jsonResponse({ ok: true, delivered, queued: false });
+    }
+
+    if (url.pathname === '/status') {
+      const clients = this.ctx.getWebSockets('chatgpt').length;
+      this.prunePages();
+      return jsonResponse({ ok: true, clients, hasPending: this.pendingPages.size > 0 || Boolean(this.pending && Date.now() < this.pending.expiresAt) });
+    }
+
+    return jsonResponse({ ok: false, error: 'Not found.' }, 404);
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== 'string') return;
+    if (message === 'ping') {
+      ws.send('pong');
+      return;
+    }
+    try {
+      const data = JSON.parse(message);
+      if (data?.type === 'ping') {
+        ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+      }
+    } catch {
+      // Ignore non-JSON control messages
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Ignore already-closed sockets
+    }
+  }
+}

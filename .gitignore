@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+/supernote-gpt-config.json
+**/supernote-gpt-config.json
+*.snplg
+*.note
+/SupernoteGPT/
+/result
+/supernote-plugin/build/

@@ -1,0 +1,16 @@
+{
+  "relayUrl": "https://supernote-gpt-relay.YOUR_SUBDOMAIN.workers.dev",
+  "room": "manta-main",
+  "token": "REPLACE_WITH_LONG_RANDOM_SECRET",
+  "includeEditedPages": false,
+  "prompt": "Answer the user's handwritten question shown in the cropped image, using the full notebook page for context.",
+  "screenWidth": 1920,
+  "screenHeight": 2560,
+  "cornerRegion": {
+    "x": 0.954,
+    "y": 0.9655,
+    "width": 0.046,
+    "height": 0.0345
+  },
+  "modalAutoCloseMs": 2200
+}
