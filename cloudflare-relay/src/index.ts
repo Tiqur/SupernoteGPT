@@ -2,13 +2,15 @@
  * SupernoteGPT Cloudflare Relay (Worker + Durable Object)
  *
  * - Runs on Cloudflare Workers Free plan (SQLite-backed Durable Object + WebSocket Hibernation API).
- * - Zero disk persistence: PNG payloads live in RAM only during delivery (max 15s reconnect buffer).
+ * - PNG payloads live in RAM only. Annotation replies are temporarily stored in SQLite.
  * - Both Supernote Manta and ChatGPT Web (iPad/PC) connect outbound over HTTPS/WSS port 443,
  *   bypassing campus/cafe Wi-Fi client isolation.
  *
  * Secret setup (recommended):
  *   npx wrangler secret put RELAY_TOKEN
  */
+
+import { CAPTURE_ID, parseMarks, REPLY_TTL_MS } from './replies';
 
 export interface Env {
   RELAY_ROOM: DurableObjectNamespace;
@@ -98,10 +100,63 @@ export class RelayRoom {
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS annotation_replies (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, reply TEXT)');
+  }
+
+  async alarm(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    sql.exec('DELETE FROM annotation_replies WHERE expires <= ?', Date.now());
+    const { expires } = sql.exec<{ expires: number | null }>('SELECT MIN(expires) AS expires FROM annotation_replies').one();
+    if (expires !== null) await this.ctx.storage.setAlarm(expires);
+  }
+
+  private async registerCapture(id: string): Promise<Response | null> {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    sql.exec('DELETE FROM annotation_replies WHERE expires <= ?', now);
+    if (sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM annotation_replies').one().count >= 64) {
+      return jsonResponse({ ok: false, error: 'Too many pending captures.' }, 429);
+    }
+    const expires = now + REPLY_TTL_MS;
+    if (!sql.exec('INSERT OR IGNORE INTO annotation_replies (id, expires) VALUES (?, ?)', id, expires).rowsWritten) {
+      return jsonResponse({ ok: false, error: 'Capture already registered.' }, 409);
+    }
+    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(expires);
+    return null;
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === '/reply-capture' && request.method === 'POST') {
+      const id = url.searchParams.get('captureId') || '';
+      if (!CAPTURE_ID.test(id)) return jsonResponse({ ok: false, error: 'Invalid capture ID.' }, 400);
+      return await this.registerCapture(id) ?? jsonResponse({ ok: true }, 201);
+    }
+
+    if (url.pathname === '/reply' && (request.method === 'POST' || request.method === 'GET')) {
+      const id = url.searchParams.get('captureId') || '';
+      if (!CAPTURE_ID.test(id)) return jsonResponse({ ok: false, error: 'Invalid capture ID.' }, 400);
+      const sql = this.ctx.storage.sql;
+      const read = () => sql.exec<{ reply: string | null }>('SELECT reply FROM annotation_replies WHERE id = ? AND expires > ?', id, Date.now()).toArray()[0];
+      if (request.method === 'GET') {
+        const entry = read();
+        if (!entry) return jsonResponse({ ok: false, error: 'Unknown or expired capture.' }, 404);
+        const headers = { 'Cache-Control': 'no-store', 'Content-Type': 'application/json', ...corsHeaders() };
+        return new Response(entry.reply, { status: entry.reply === null ? 204 : 200, headers });
+      }
+      const raw = await request.text();
+      if (raw.length > 4096) return jsonResponse({ ok: false, error: 'Reply too large.' }, 413);
+      let marks;
+      try { marks = parseMarks(JSON.parse(raw)?.marks); } catch { marks = null; }
+      if (!marks) return jsonResponse({ ok: false, error: 'Invalid annotation reply.' }, 400);
+      const reply = JSON.stringify({ captureId: id, marks });
+      const entry = read();
+      if (!entry) return jsonResponse({ ok: false, error: 'Unknown or expired capture.' }, 404);
+      if (entry.reply !== null && entry.reply !== reply) return jsonResponse({ ok: false, error: 'Reply already recorded.' }, 409);
+      if (entry.reply === null) sql.exec('UPDATE annotation_replies SET reply = ? WHERE id = ?', reply, id);
+      return jsonResponse({ ok: true });
+    }
 
     if (url.pathname === '/poll' && request.method === 'POST') {
       this.prunePages();
@@ -171,14 +226,24 @@ export class RelayRoom {
         return jsonResponse({ ok: false, error: 'Body must be valid JSON.' }, 400);
       }
 
+      const type = parsed.type || 'ask';
+      const canAnnotate = (type === 'ask' || type === 'attach') && typeof parsed.pagePngBase64 === 'string' && parsed.pagePngBase64.length > 0;
+      const captureId = canAnnotate
+        ? (typeof parsed.captureId === 'string' && CAPTURE_ID.test(parsed.captureId) ? parsed.captureId : crypto.randomUUID())
+        : null;
+      if (captureId !== null) {
+        const error = await this.registerCapture(captureId);
+        if (error) return error;
+      }
       const envelope = JSON.stringify({
-        type: parsed.type || 'ask',
+        type,
         seq: parsed.seq ?? Date.now(),
         ts: Date.now(),
         pageNum: parsed.pageNum ?? null,
         noteName: parsed.noteName ?? null,
         pageKey: typeof parsed.pageKey === 'string' ? parsed.pageKey.slice(0, 80) : null,
         bbox: parsed.bbox ?? null,
+        ...(captureId === null ? {} : { captureId }),
         prompt: parsed.prompt ?? null,
         mimeType: parsed.mimeType || 'image/png',
         pagePngBase64: parsed.pagePngBase64 || null,

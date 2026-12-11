@@ -18,6 +18,7 @@ for (const dryRun of [false, true]) test(`Attach Page ${dryRun ? 'previews only 
     DataTransfer: class { files = []; items = { add: (file) => this.files.push(file) }; },
     ui: { dryRun: { checked: dryRun }, previewImg: {}, frames: {}, cropFrame: {}, cropImg: { removeAttribute() {} }, previewMeta: {} },
     busy: false, previewUrls: [], sendHistory: [], includeFullPage: false, queuedPages: queue,
+    annotationsEnabled: false, annotationRevision: 0, releaseReview: undefined,
     base64ToBlob: () => new Blob(['current page']),
     cropAndLabelQuestion: () => assert.fail('Must not crop an attachment'),
     findComposer: () => composer, findUploadInput: () => input, getDraftText: () => 'Existing draft',

@@ -139,6 +139,7 @@ export async function captureAndSendToRelay(
 ): Promise<SendResult> {
   const startedAt = Date.now();
   const seq = ++seqCounter;
+  const captureId = `${startedAt.toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 
   if (!config.relayUrl || !config.token) {
     return {
@@ -232,6 +233,7 @@ export async function captureAndSendToRelay(
       type: selection ? 'ask' : 'attach',
       pageKey: pageKey(filePath),
       seq,
+      captureId,
       pageNum,
       noteName: basename(filePath),
       bbox,
@@ -259,7 +261,7 @@ export async function captureAndSendToRelay(
     noteName: basename(filePath),
     message: selection
       ? (delivered > 0 ? 'Selection sent to browser' : 'Selection queued on relay') + contextNote + timingNote
-      : (delivered > 0 ? 'Page sent to browser for attachment' : 'Page queued for attachment'),
+      : (delivered > 0 ? 'Page sent to browser' : 'Page queued for browser'),
   };
 }
 

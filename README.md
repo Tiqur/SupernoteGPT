@@ -5,7 +5,7 @@ Send handwritten questions from a **Supernote Manta** to **ChatGPT Web** over an
 ## What's Inside
 
 1. `cloudflare-relay/` — Free-tier Cloudflare Worker + SQLite-backed Durable Object (`RelayRoom`) using the WebSocket Hibernation API.
-2. `userscript/supernote-gpt-relay.user.js` — Receives page images, attaches them to ChatGPT, and clicks Send unless Dry run is enabled.
+2. `userscript/supernote-gpt-relay.user.js` — Receives page images and renders optional annotations in the browser. Dry run only previews the capture.
 3. `supernote-plugin/` — React Native (`sn-plugin-lib`) Supernote plugin with:
    - **Send to GPT** in the NOTE lasso toolbar; saves and exports only when tapped
    - Full-page PNG and a crop of the selected handwriting
@@ -61,7 +61,9 @@ curl -X POST "https://supernote-gpt-relay.<your-subdomain>.workers.dev/send?room
 3. Install the `.snplg` via **Settings → Apps → Plugins → Add Plugin**.
 4. Open a Note, select handwriting with the lasso, then tap **Send to GPT**. A brief toast reports the relay result. Check **Latest capture** for the image preview and **Send history** for the latest 30 attempts in that tab. Enable **Dry run** to check without submitting to ChatGPT.
 
-To attach just the current page, tap **Attach Page** in the NOTE toolbar (no lasso needed). With the browser connected and Dry run off, the current page is added to the open ChatGPT draft without adding text, attaching queued pages, or clicking Send. You decide when to submit it.
+For a whole-page question, tap **Attach Page** in the NOTE toolbar (no lasso needed). It stages just the current page, not the queued pages, and never clicks Send. Add your question if needed, then use ChatGPT’s Send button. Lasso **Send to GPT** still submits automatically.
+
+**Manta pill → Offer note marks** is on by default and saves immediately. It attaches the one-message instructions as a `.txt` file so they don't fill the chat bubble. Once ChatGPT finishes, open **Manta → Latest capture → Annotated page**: red for corrections, amber for hints, green for essential correct steps. Callouts avoid one another and connect to the handwriting with arrows. Drag to reposition a label, or click it (or the numbered button below the preview) to insert a reference into the draft without sending. Turn the switch off to use either button without the instruction file. Dry run stages and submits nothing.
 
 **Include edited pages** is optional. Open the plugin's settings and use the switch for the current session, or set `"includeEditedPages": true` in the Manta config. The first lasso send records a baseline for that notebook. Later sends compare saved page elements and queue up to six changed pages from the same notebook alongside the lasso capture; remaining changes are considered on the next send. Baselines reset when the plugin process restarts. No capture or scan runs on ordinary writing or page turns. Keep the browser connected while sending.
 
@@ -73,10 +75,6 @@ To attach just the current page, tap **Attach Page** in the NOTE toolbar (no las
 
 Run the local polling regression test with `nix develop path:. --command node --test tests/relay-poll.test.cjs`. The explicit `path:.` also works with Nix versions that cannot read SHA-256 Git repositories.
 
-## Future idea: a two-way notebook
+## Native annotations (not enabled)
 
-Imagine lassoing a solution and getting a reply back **on the Manta**: a note beside the mistake, a highlight over the exact step, or a new practice problem rendered in LaTeX. A stretch goal is a reply that appears line by line in a handwriting style, like a Harry Potter notebook.
-
-The relay is a starting point, not a finished return channel. WebSockets are duplex, but today the Manta uploads over HTTPS and the browser receives via WebSocket or HTTP polling. To send replies back, the browser would capture the assistant response for the specific submitted turn, post it with the capture ID, and the Manta would fetch it over HTTPS. Start with a finished reply and a preview opened on demand. Then try rendered equations and reviewable annotations on a scratch page or separate layer, leaving the original ink unchanged. The SDK exposes note/page creation and element insertion, but supported element formats, coordinate alignment, and live refresh need device verification.
-
-Typeset math is easier to validate than handwriting-style rendering. If streaming works, update by line or equation rather than by token: partial LaTeX is hard to render and frequent updates could flicker or interrupt writing on E Ink. Keep all of this opt-in and don't write into the notebook without confirmation.
+Annotations stay in the browser. The dormant relay reply endpoints can be used for a future opt-in Manta return path. Native insertion needs a scratch-note check for SDK element format, coordinates, refresh, and preservation of existing ink before enabling.

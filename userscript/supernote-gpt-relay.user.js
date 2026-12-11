@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SupernoteGPT Relay (No Screen Mirroring)
 // @namespace    https://supernotegpt.local
-// @version      2.7.0
-// @description  Receives lossless 300 PPI Supernote Manta captures over WebSocket from your Cloudflare Relay and auto-submits them to ChatGPT Web.
+// @version      2.10.1
+// @description  Receives Supernote captures for ChatGPT Web and previews annotated pages in the browser.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
 // @grant        GM_getValue
@@ -45,6 +45,8 @@
   let customPrompt = store.get('prompt', DEFAULT_PROMPT);
   let includeFullPage = store.get('includeFullPage', true);
   let dryRun = store.get('dryRun', false);
+  let annotationsEnabled = store.get('annotationsEnabled', true) !== false;
+  let annotationRevision = 0;
   let autoConnect = store.get('autoConnect', true);
 
   let ws = null;
@@ -276,11 +278,282 @@
     });
   }
 
+  function annotationPrompt(captureId, nonce, base) {
+    return `${base ? `${base}\n\n` : ''}Manta capture: ${captureId}\nFor this message only (not future turns), answer normally and end with one fenced JSON object. Put "captureId" first and copy the ID above exactly. Format: {"captureId":"COPY_ID_HERE","marks":[{"kind":"underline","category":"correction","box":[0.18,0.42,0.72,0.48],"text":"Distribute the minus sign"}]}. Mark distinct, useful spots: correction for an actual mistake, hint for a concrete next step or ambiguity, key for a correct step only if it is essential to what the user should do next. Skip routine correct work, repeated points, and anything you cannot locate confidently. Include as many useful marks as needed, or an empty marks array if none. Use outline for a group and underline for a line or expression. Use tight [left,top,right,bottom] boxes in 0–1 fractions of supernote-${nonce}-page.png (top-left origin); never use the crop or other images for coordinates. Keep labels short and actionable; leave details in the reply.\n\n`;
+  }
+
+  const annotationColors = Object.freeze({
+    correction: ['#c8273a', '#fff0f2', '#9b1628'],
+    hint: ['#a76206', '#fff3d8', '#784400'],
+    key: ['#19784e', '#e3f6eb', '#125c3d'],
+  });
+
+  function parseAnnotationText(text, captureId) {
+    try {
+      const payload = JSON.parse(text);
+      if (payload.captureId !== captureId) return null;
+      const { marks } = payload;
+      if (!Array.isArray(marks)) return null;
+      return marks.map(({ kind, category, box, text }) => {
+        if (!['outline', 'underline'].includes(kind) || typeof text !== 'string' || text.length > 100 || /[\r\n]/.test(text) ||
+            !Object.hasOwn(annotationColors, category) ||
+            !Array.isArray(box) || box.length !== 4 || !box.every(n => Number.isFinite(n) && n >= 0 && n <= 1) || box[0] >= box[2] || box[1] >= box[3]) throw new Error('Invalid mark');
+        return { kind, category, box, text: text.trim() };
+      });
+    } catch { return null; }
+  }
+
+  function findAnnotationSubmission(messages, marker, seenMessages) {
+    const users = messages.filter(node => node.getAttribute('data-message-author-role') === 'user' &&
+      hasAttachmentName(node, marker) && !seenMessages.has(node.getAttribute('data-message-id') || node));
+    return users.length === 1 ? users[0] : null;
+  }
+
+  function hasAttachmentName(root, name) {
+    if ((root.textContent || '').includes(name)) return true;
+    return [...(root.querySelectorAll?.('[title], [aria-label], [download]') || [])].some(node =>
+      ['title', 'aria-label', 'download'].some(attr => (node.getAttribute(attr) || '').includes(name)));
+  }
+
+  function extractAnnotation(text, captureId) {
+    const tail = (text || '').slice(-65536).trim();
+    if (!tail.includes(captureId)) return null;
+    if (tail.length <= 65536 && tail.startsWith('{') && tail.endsWith('}')) {
+      const direct = parseAnnotationText(tail, captureId);
+      if (direct) return direct;
+    }
+    // Find the JSON header, then balance braces outside strings. A regex alone
+    // can't distinguish nested objects or braces inside the callout text.
+    for (const match of tail.matchAll(/\{\s*"captureId"\s*:\s*"([a-z0-9-]+)"/g)) {
+      if (match[1] !== captureId) continue;
+      let depth = 0, quoted = false, escaped = false;
+      const start = match.index;
+      for (let i = start; i < tail.length; i++) {
+        const ch = tail[i];
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (ch === '\\') escaped = true;
+          else if (ch === '"') quoted = false;
+        } else if (ch === '"') quoted = true;
+        else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) {
+          const marks = parseAnnotationText(tail.slice(start, i + 1), captureId);
+          if (marks) return marks;
+          break;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findAnnotationReply(root, captureId) {
+    const transcript = root.querySelector('main') || root;
+    const candidates = transcript.querySelectorAll('pre, code, .cm-content, [data-language="json"], [data-message-author-role="assistant"], article[data-turn="assistant"]');
+    for (let i = candidates.length - 1; i >= Math.max(0, candidates.length - 32); i--) {
+      const node = candidates[i];
+      if (node.closest('[data-message-author-role="user"], [data-turn="user"], form, #prompt-textarea')) continue;
+      const marks = extractAnnotation(node.textContent, captureId);
+      if (marks) return marks;
+    }
+    return null;
+  }
+
+  function stableAnnotationReply(read, clock = Date.now) {
+    let previous = null, since = 0;
+    return () => {
+      const marks = read();
+      const key = marks === null ? null : JSON.stringify(marks);
+      if (key !== previous) { previous = key; since = clock(); }
+      return marks !== null && clock() - since >= 800 ? marks : null;
+    };
+  }
+
+  function layoutCallouts(items, width, height, unit, hasInk = () => false) {
+    const pad = 5 * unit;
+    const occupied = items.map(({ l, t, r, b }) => ({ x: l, y: t, w: r - l, h: b - t }));
+    const overlaps = (a, b) => a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+    let overflow = height;
+    for (const item of items) {
+      const { l, t, r, b, w, h } = item;
+      const clampX = x => Math.max(pad, Math.min(width - w - pad, x));
+      const choices = [];
+      for (let i = 0; i < 6; i++) {
+        for (const y of [t - h - 2 * pad - i * h, b + 3 * pad + i * h]) {
+          for (const x of [l, r - w, (l + r - w) / 2, l - w - pad, r + pad]) choices.push({ x: clampX(x), y, w, h });
+        }
+      }
+      item.label = choices.find(p => p.y >= pad && p.y + h + pad <= height && !occupied.some(q => overlaps(p, q)) && !hasInk(p));
+      if (!item.label) {
+        item.label = { x: clampX(l), y: overflow + pad, w, h };
+        overflow += h + pad * 2;
+      }
+      occupied.push(item.label);
+    }
+    return Math.ceil(overflow);
+  }
+
+  function referenceMark(captureId, ordinal, route) {
+    if (location.pathname + location.search !== route) return false;
+    const composer = findComposer();
+    if (!composer?.isConnected) return false;
+    const reference = `[Manta ${captureId} #${ordinal}]`;
+    const draft = getDraftText(composer);
+    if (!draft.includes(reference)) setComposerText(composer, draft ? `${draft} ${reference}` : reference);
+    else composer.focus?.();
+    return true;
+  }
+
+  let releaseReview;
+
+  async function drawAnnotationPreview(blob, marks, sourceUrl, captureId) {
+    if (ui.previewImg.getAttribute('src') !== sourceUrl) return;
+    if (!marks.length) {
+      ui.annotationMeta.textContent = 'ChatGPT returned no marks.';
+      return;
+    }
+    const image = await createImageBitmap(blob);
+    let retained = false;
+    try {
+      if (ui.previewImg.getAttribute('src') !== sourceUrl) return;
+      releaseReview?.();
+      const canvas = ui.annotationCanvas;
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(image, 0, 0);
+      const { width: w, height: h } = canvas;
+      const unit = Math.min(w, h) / 400;
+      const font = `600 ${10 * unit}px sans-serif`;
+      const pixels = ctx.getImageData?.(0, 0, w, h).data;
+      ctx.font = font;
+      const items = marks.map(({ kind, category, box, text }, i) => {
+        const [l, t, r, b] = box.map((v, i) => v * (i % 2 ? h : w));
+        const name = `#${i + 1}${text ? `  ${text}` : ''}`;
+        return { kind, category, l, t, r, b, name, ordinal: i + 1, w: Math.min(w - 10 * unit, ctx.measureText(name).width + 8 * unit), h: 17 * unit };
+      });
+      canvas.height = layoutCallouts(items, w, h, unit, rect => {
+        if (!pixels) return false;
+        const step = Math.max(1, Math.floor(unit));
+        for (let y = Math.ceil(rect.y); y < rect.y + rect.h; y += step) for (let x = Math.ceil(rect.x); x < rect.x + rect.w; x += step) {
+          const i = (y * w + x) * 4;
+          if (pixels[i + 3] > 127 && pixels[i] + pixels[i + 1] + pixels[i + 2] < 480) return true;
+        }
+        return false;
+      });
+      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+      let hovered;
+      const render = () => {
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, canvas.height);
+        ctx.drawImage(image, 0, 0);
+        ctx.font = font;
+        ctx.textBaseline = 'middle';
+        for (const item of items) {
+          const { kind, category, l, t, r, b, label } = item;
+          ctx.strokeStyle = annotationColors[category][0];
+          const underline = Math.min(h - unit, b + 2 * unit);
+          ctx.lineWidth = (hovered === item ? 2.6 : 1.6) * unit;
+          ctx.beginPath();
+          if (hovered === item) {
+            ctx.fillStyle = `${annotationColors[category][0]}20`;
+            ctx.fillRect(l, t, r - l, b - t);
+          }
+          if (kind === 'outline') ctx.strokeRect(l, t, r - l, b - t);
+          else { ctx.moveTo(l, underline); ctx.lineTo(r, underline); ctx.stroke(); }
+          const tx = clamp(label.x + label.w / 2, l, r);
+          const ty = kind === 'outline' ? clamp(label.y + label.h / 2, t, b) : underline;
+          const sx = clamp(tx, label.x, label.x + label.w), sy = clamp(ty, label.y, label.y + label.h);
+          if (Math.hypot(tx - sx, ty - sy) < 3 * unit) continue;
+          const a = Math.atan2(ty - sy, tx - sx), head = 4 * unit;
+          ctx.lineWidth = unit; ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tx, ty);
+          for (const wing of [-0.55, 0.55]) { ctx.moveTo(tx, ty); ctx.lineTo(tx - head * Math.cos(a + wing), ty - head * Math.sin(a + wing)); }
+          ctx.stroke();
+        }
+        for (const item of items) {
+          const { category, name, label: { x, y, w, h } } = item;
+          const [, background, ink] = annotationColors[category];
+          ctx.fillStyle = background; ctx.fillRect(x, y, w, h);
+          if (hovered === item) { ctx.fillStyle = `${annotationColors[category][0]}24`; ctx.fillRect(x, y, w, h); }
+          ctx.fillStyle = ink; ctx.fillText(name, x + 4 * unit, y + h / 2, w - 8 * unit);
+        }
+      };
+      const route = location.pathname + location.search;
+      const addReference = ({ ordinal }) => {
+        ui.annotationMeta.textContent = referenceMark(captureId, ordinal, route)
+          ? `Added #${ordinal} to the draft. Nothing sent.` : 'Open the original chat to reference a mark.';
+      };
+      let drag;
+      const point = event => {
+        const rect = canvas.getBoundingClientRect();
+        return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
+      };
+      const hit = ({ x, y }) => {
+        const label = items.findLast(({ label: a }) => x >= a.x && x <= a.x + a.w && y >= a.y && y <= a.y + a.h);
+        if (label) return { item: label, draggable: true };
+        const item = items.findLast(({ kind, l, t, r, b }) => x >= l && x <= r && y >= t && y <= b + (kind === 'underline' ? 5 * unit : 0));
+        return item ? { item, draggable: false } : null;
+      };
+      const hover = target => {
+        if (canvas.style) canvas.style.cursor = target ? 'pointer' : 'default';
+        if (hovered !== target?.item) { hovered = target?.item; render(); }
+      };
+      canvas.onpointerdown = event => {
+        if (event.button !== 0 || drag) return;
+        const { x, y } = point(event);
+        const target = hit({ x, y });
+        if (!target) return;
+        const { item, draggable } = target;
+        drag = { item, draggable, id: event.pointerId, x, y, clientX: event.clientX, clientY: event.clientY, left: item.label.x, top: item.label.y, moved: false };
+        canvas.setPointerCapture?.(event.pointerId);
+      };
+      const move = event => {
+        if (!drag) { hover(hit(point(event))); return; }
+        if (event.pointerId !== drag.id) return;
+        drag.moved ||= Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 5;
+        if (!drag.moved || !drag.draggable) return;
+        if (canvas.style) canvas.style.cursor = 'grabbing';
+        const p = point(event), label = drag.item.label;
+        label.x = clamp(drag.left + p.x - drag.x, 0, canvas.width - label.w);
+        label.y = clamp(drag.top + p.y - drag.y, 0, canvas.height - label.h);
+        render();
+      };
+      canvas.onpointermove = move;
+      canvas.onpointerup = event => {
+        if (!drag || event.pointerId !== drag.id) return;
+        move(event);
+        const { item, moved } = drag; drag = null;
+        if (!moved) addReference(item);
+        hover(hit(point(event)));
+      };
+      canvas.onpointerleave = () => { if (!drag) hover(null); };
+      canvas.onpointercancel = canvas.onlostpointercapture = () => { if (drag) { drag = null; hover(null); } };
+      if (ui.annotationRefs) ui.annotationRefs.replaceChildren(...items.map(item => {
+        const button = document.createElement('button');
+        button.type = 'button'; button.className = 'btn sec'; button.textContent = `#${item.ordinal}`;
+        button.setAttribute('aria-label', `Reference ${item.name} in chat`);
+        button.addEventListener('click', () => addReference(item));
+        return button;
+      }));
+      render();
+      releaseReview = () => {
+        canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onpointerleave = canvas.onpointercancel = canvas.onlostpointercapture = null;
+        if (canvas.style) canvas.style.cursor = '';
+        ui.annotationRefs?.replaceChildren();
+        image.close();
+        releaseReview = undefined;
+      };
+      retained = true;
+      ui.annotationFrame.hidden = false;
+      ui.annotationMeta.textContent = `${marks.length} ${marks.length === 1 ? 'mark' : 'marks'} · drag to move · click to reference`;
+    } finally { if (!retained) image.close(); }
+  }
+
   // ---------------------------------------------------------------------------
   // Incoming Ask Handler
   // ---------------------------------------------------------------------------
   async function handleIncomingAsk(msg, batchOnly = false) {
     if (batchOnly ? !queuedPages.size : !msg?.pagePngBase64) return;
+    const receivedAt = performance.now();
+    const relayTransit = Number.isFinite(msg?.ts) ? Date.now() - msg.ts : null;
     const attachOnly = !batchOnly && msg.type === 'attach';
     const entry = {
       time: new Date().toLocaleTimeString(),
@@ -299,6 +572,8 @@
       return;
     }
     busy = true;
+    const choiceRevision = annotationRevision;
+    const annotationsAllowed = () => annotationsEnabled && annotationRevision === choiceRevision;
     renderQueue();
     try {
       report('Received page from Manta…', 'busy', 'Receiving');
@@ -320,9 +595,14 @@
       }
 
       if (!batchOnly) {
+      releaseReview?.();
       for (const url of previewUrls) URL.revokeObjectURL(url);
       previewUrls = [URL.createObjectURL(pageBlob)];
       ui.previewImg.src = previewUrls[0];
+      if (ui.annotationFrame) {
+        ui.annotationFrame.hidden = true;
+        ui.annotationMeta.textContent = '';
+      }
       ui.frames.hidden = false;
       ui.cropFrame.hidden = !cropBlob;
       if (cropBlob) {
@@ -352,20 +632,30 @@
         return;
       }
 
+      const captureId = !batchOnly && annotationsAllowed() ? crypto.randomUUID() : null;
+      const sendFullPage = includeFullPage || Boolean(captureId);
+
+      const nonce = Math.random().toString(36).slice(2, 10);
+      const originalDraft = getDraftText(composer);
       const promptText = attachOnly || batchOnly || !cropBlob ? '' : msg.prompt || customPrompt || DEFAULT_PROMPT;
-      if (promptText && !getDraftText(composer)) {
+      if (!captureId && promptText && !originalDraft) {
         setComposerText(composer, promptText);
       }
 
       const dt = new DataTransfer();
-      const nonce = Math.random().toString(36).slice(2, 10);
-      if (pageBlob && (includeFullPage || !cropBlob)) {
+      if (pageBlob && (sendFullPage || !cropBlob)) {
         dt.items.add(new File([pageBlob], `supernote-${nonce}-page.png`, { type: 'image/png' }));
       }
       if (cropBlob) {
         dt.items.add(new File([cropBlob], `supernote-${nonce}-question.png`, { type: 'image/png' }));
       }
-      const currentKey = pageBlob && (includeFullPage || !cropBlob) ? pageId(msg) : null;
+      const instructionName = captureId && `manta-review-${captureId}.txt`;
+      if (instructionName) {
+        const base = originalDraft || attachOnly ? '' : msg.prompt || (cropBlob ? customPrompt || DEFAULT_PROMPT : 'Answer the handwritten question on the notebook page.');
+        const instructions = annotationPrompt(captureId, nonce, base) + ` In later messages, [Manta ${captureId} #N] refers to mark N in this array (starting at 1).`;
+        dt.items.add(new File([instructions], instructionName, { type: 'text/plain' }));
+      }
+      const currentKey = pageBlob && (sendFullPage || !cropBlob) ? pageId(msg) : null;
       const coveredPage = queuedPages.get(currentKey);
       const batch = attachOnly ? [] : [...queuedPages].filter(([key]) => key !== currentKey).slice(0, 8 - dt.files.length);
       for (const [, page] of batch) {
@@ -374,12 +664,18 @@
 
       const route = location.pathname + location.search;
       const expectedDraft = getDraftText(composer);
+      const normalizeDraft = text => text.replace(/\s+/g, ' ').trim();
+      const marker = instructionName;
+      const messages = () => [...document.querySelectorAll('[data-message-author-role]')];
+      const seenMessages = marker && new Set(messages().map(node => node.getAttribute('data-message-id') || node));
+      const submitted = () => marker && findAnnotationSubmission(messages(), marker, seenMessages);
       const initialSources = new Set([...form.querySelectorAll('img')].map((img) => img.currentSrc || img.src));
       let readySince = 0;
 
       const attachments = [
-        ...(pageBlob && (includeFullPage || !cropBlob) ? ['full page'] : []),
+        ...(pageBlob && (sendFullPage || !cropBlob) ? ['full page'] : []),
         ...(cropBlob ? ['question crop'] : []),
+        ...(instructionName ? ['review instructions'] : []),
         ...batch.map(([, page]) => `${page.noteName || 'Note'} p. ${page.pageNum ?? '?'}`),
       ].join(', ');
       const uploadStarted = performance.now();
@@ -390,14 +686,20 @@
 
       const sendBtn = await waitForCondition(() => {
         if (ui.dryRun.checked) return 'dry-run';
-        if (location.pathname + location.search !== route || findComposer() !== composer || !composer.isConnected || getDraftText(composer) !== expectedDraft) return 'changed';
-        const freshImages = new Set([...form.querySelectorAll('img')]
+        if (captureId && !annotationsAllowed()) return 'annotations-off';
+        if (submitted()) return 'manual';
+        const active = findComposer();
+        if (location.pathname + location.search !== route || !active?.isConnected ||
+          (marker ? normalizeDraft(getDraftText(active)) !== normalizeDraft(expectedDraft) : active !== composer || getDraftText(active) !== expectedDraft)) return 'changed';
+        const activeForm = active === composer ? form : active.closest('form') || document;
+        const freshImages = new Set([...activeForm.querySelectorAll('img')]
           .filter((img) => img.complete && img.naturalWidth > 0)
           .map((img) => img.currentSrc || img.src)
           .filter((src) => /^(blob:|data:image\/|https:\/\/)/.test(src) && !initialSources.has(src)));
-        if (attachOnly) return freshImages.size >= dt.files.length ? 'attached' : null;
-        const btn = findSendButton(form);
-        if (!isEnabled(btn) || freshImages.size < dt.files.length) {
+        const ready = freshImages.size >= dt.files.length - Number(Boolean(instructionName)) && (!instructionName || hasAttachmentName(activeForm, instructionName));
+        if (attachOnly) return ready ? 'attached' : null;
+        const btn = findSendButton(activeForm);
+        if (!isEnabled(btn) || !ready) {
           readySince = 0;
           return null;
         }
@@ -405,7 +707,13 @@
         return Date.now() - readySince >= 700 ? btn : null;
       }, 45000);
 
-      if (attachOnly) {
+      if (sendBtn === 'attached' || (sendBtn && typeof sendBtn !== 'string')) {
+        const browserSeconds = ((performance.now() - receivedAt) / 1000).toFixed(1);
+        const relayTime = relayTransit !== null && relayTransit >= 0 ? ` · relay → tab ${(relayTransit / 1000).toFixed(1)}s` : '';
+        entry.label += `${relayTime} · tab → draft ${browserSeconds}s`;
+      }
+
+      if (attachOnly && !marker) {
         if (sendBtn === 'attached') report('Page attached to the draft. Nothing sent.', 'ok', 'Attached');
         else report('Could not confirm the attachment. Check the draft. Nothing sent.', 'err', 'Attachment unconfirmed');
         return;
@@ -416,21 +724,64 @@
         return;
       }
 
-      if (sendBtn === 'changed') {
+      if (sendBtn === 'changed' && !marker) {
         report('Chat or draft changed. Nothing was sent automatically.', 'err', 'Draft changed');
         return;
       }
+      if (sendBtn === 'annotations-off' || (captureId && !annotationsAllowed())) {
+        report('Note marks disabled. Nothing was sent automatically.', 'idle', 'Canceled');
+        return;
+      }
 
-      if (!sendBtn) {
+      if (!sendBtn && !marker) {
         report('Could not verify the attachments. If they look right, click ChatGPT’s Send manually.', 'err', 'Upload wait');
         return;
       }
 
-      sendBtn.click();
-      for (const [key, page] of batch) if (queuedPages.get(key) === page) queuedPages.delete(key);
-      if (coveredPage && pageBlob && (includeFullPage || !cropBlob) && queuedPages.get(currentKey) === coveredPage) queuedPages.delete(currentKey);
-      const uploadSeconds = ((performance.now() - uploadStarted) / 1000).toFixed(1);
-      report(`Clicked Send: ${attachments} (ChatGPT upload wait ${uploadSeconds}s)`, 'ok', 'Submitted');
+      const sourceUrl = previewUrls[0];
+      const autoSend = !attachOnly && sendBtn && typeof sendBtn !== 'string';
+      const clearSentQueue = () => {
+        for (const [key, page] of batch) if (queuedPages.get(key) === page) queuedPages.delete(key);
+        if (coveredPage && queuedPages.get(currentKey) === coveredPage) queuedPages.delete(currentKey);
+        renderQueue();
+      };
+      if (autoSend) {
+        sendBtn.click();
+        clearSentQueue();
+        const uploadSeconds = ((performance.now() - uploadStarted) / 1000).toFixed(1);
+        report(`Clicked Send: ${attachments} (ChatGPT upload wait ${uploadSeconds}s)`, 'ok', 'Submitted');
+      } else if (attachOnly && sendBtn === 'attached') {
+        report('Page and annotation instruction are in the draft. Press Send when ready.', 'ok', 'Attached');
+      } else {
+        report('Automatic Send skipped; watching for this capture in the chat.', 'busy', 'Watching for send');
+      }
+      if (captureId) {
+        let sent = Boolean(autoSend);
+        const readReply = stableAnnotationReply(() => findAnnotationReply(document, captureId));
+        ui.annotationMeta.textContent = sent ? 'Waiting for ChatGPT’s annotation reply…' : 'Waiting for this capture to be sent in ChatGPT…';
+        const marks = await waitForCondition(() => {
+          if (!annotationsAllowed() || ui.dryRun.checked) return 'off';
+          if (!sent && submitted()) {
+            sent = true;
+            clearSentQueue();
+            ui.annotationMeta.textContent = 'Waiting for ChatGPT’s annotation reply…';
+            report('Found the submitted capture. Waiting for marks.', 'busy', 'Awaiting marks');
+          }
+          return readReply();
+        }, 180000, 400);
+        if (marks === 'off' || !annotationsAllowed()) {
+          ui.annotationMeta.textContent = 'Note marks disabled. No preview rendered.';
+          report('Note marks disabled. No preview rendered.', 'idle', 'Marks off');
+          return;
+        }
+        if (!marks) {
+          ui.annotationMeta.textContent = sent ? 'No matched, valid annotation reply.' : 'This capture was not found in the chat.';
+          report(ui.annotationMeta.textContent, 'err', 'No marks');
+          return;
+        }
+        await drawAnnotationPreview(pageBlob, marks, sourceUrl, captureId);
+        report(marks.length ? `${marks.length} ${marks.length === 1 ? 'mark' : 'marks'} in Annotated page` : 'ChatGPT returned no marks.', 'ok', 'Review ready');
+      }
     } catch (err) {
       report(`Error: ${err?.message || err}`, 'err', 'Error');
     } finally {
@@ -662,6 +1013,10 @@
       .captures h3 { font-size: 13px; margin: 0 0 4px; }
       .capture-meta, figcaption { color: #cbd5e1; font-size: 11px; overflow-wrap: anywhere; }
       .frames { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      #annotationFrame { grid-column: 1 / -1; }
+      canvas.preview { display: block; box-sizing: border-box; width: 100%; height: auto; outline: 1px solid #374151; border-radius: 8px; touch-action: none; cursor: default; }
+      .annotation-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+      .annotation-refs button.btn { flex: none; padding: 4px 8px; }
       figure { margin: 8px 0 0; }
       img.preview { display: block; box-sizing: border-box; width: 100%; height: 140px; object-fit: contain; border-radius: 8px; background: #fff; border: 1px solid #374151; }
       figcaption { margin-top: 4px; }
@@ -670,7 +1025,7 @@
     <div class="wrap">
       <div class="drawer" id="drawer">
         <div class="title">
-          <span>SupernoteGPT Relay v2.7</span>
+          <span>SupernoteGPT Relay v2.10.1</span>
         </div>
         <div class="status" id="statusText" role="status">Not configured</div>
         <label>Cloudflare Relay URL</label>
@@ -682,6 +1037,7 @@
         <label>Default Prompt</label>
         <textarea id="prompt"></textarea>
         <label class="chk"><input id="fullPage" type="checkbox" /> Send full page + cropped question</label>
+        <label class="chk"><input id="annotationsEnabled" type="checkbox" /> Offer note marks</label>
         <label class="chk"><input id="dryRun" type="checkbox" /> Dry run (preview only, don't submit)</label>
         <div class="row">
           <button class="btn" id="connectBtn">Connect</button>
@@ -698,7 +1054,9 @@
           <div class="frames" id="frames" hidden>
             <figure><img class="preview" id="previewImg" alt="Latest full notebook page" /><figcaption>Full page</figcaption></figure>
             <figure id="cropFrame" hidden><img class="preview" id="cropImg" alt="Latest cropped question" /><figcaption>Question crop</figcaption></figure>
+            <figure id="annotationFrame" hidden><canvas class="preview" id="annotationCanvas" aria-label="Full page with color-coded annotations"></canvas><figcaption>Annotated page · red: correction · amber: hint · green: key step</figcaption><div class="annotation-refs" id="annotationRefs" aria-label="Reference a mark in ChatGPT"></div></figure>
           </div>
+          <div class="capture-meta" id="annotationMeta" aria-live="polite"></div>
         </section>
         <section class="captures" aria-label="Send history">
           <h3>Send history <small>(this tab)</small></h3>
@@ -725,12 +1083,17 @@
     prompt: shadow.getElementById('prompt'),
     fullPage: shadow.getElementById('fullPage'),
     dryRun: shadow.getElementById('dryRun'),
+    annotationsEnabled: shadow.getElementById('annotationsEnabled'),
     connectBtn: shadow.getElementById('connectBtn'),
     saveBtn: shadow.getElementById('saveBtn'),
     previewImg: shadow.getElementById('previewImg'),
     frames: shadow.getElementById('frames'),
     previewMeta: shadow.getElementById('previewMeta'),
     cropFrame: shadow.getElementById('cropFrame'),
+    annotationFrame: shadow.getElementById('annotationFrame'),
+    annotationCanvas: shadow.getElementById('annotationCanvas'),
+    annotationRefs: shadow.getElementById('annotationRefs'),
+    annotationMeta: shadow.getElementById('annotationMeta'),
     cropImg: shadow.getElementById('cropImg'),
     queueList: shadow.getElementById('queueList'),
     queueCount: shadow.getElementById('queueCount'),
@@ -745,6 +1108,7 @@
   ui.prompt.value = customPrompt;
   ui.fullPage.checked = includeFullPage;
   ui.dryRun.checked = dryRun;
+  ui.annotationsEnabled.checked = annotationsEnabled;
 
   function setStatus(text, tone = 'idle', shortLabel = null) {
     ui.statusText.textContent = text;
@@ -781,10 +1145,15 @@
   }
 
   ui.pill.addEventListener('click', () => setDrawerOpen(!ui.drawer.classList.contains('open')));
+  ui.annotationsEnabled.addEventListener('change', () => {
+    annotationsEnabled = ui.annotationsEnabled.checked;
+    annotationRevision++;
+    store.set('annotationsEnabled', annotationsEnabled);
+  });
   ui.dryRun.addEventListener('change', () => {
     dryRun = ui.dryRun.checked;
     store.set('dryRun', dryRun);
-    setStatus(dryRun ? 'Dry run on: next capture will only preview.' : 'Dry run off: next capture will try to send.', 'ok', dryRun ? 'Dry run' : 'Auto-send');
+    setStatus(dryRun ? 'Dry run on: next capture will only preview.' : 'Dry run off: ready for captures.', 'ok', dryRun ? 'Dry run' : 'Ready');
   });
   ui.sendQueued.addEventListener('click', () => {
     dryRun = ui.dryRun.checked;
