@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SupernoteGPT Relay (No Screen Mirroring)
 // @namespace    https://supernotegpt.local
-// @version      2.10.3
+// @version      2.12.10
 // @description  Receives Supernote captures for ChatGPT Web and previews annotated pages in the browser.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -94,8 +94,8 @@
     ui.sendQueued.disabled = busy || !queuedPages.size;
   }
 
-  function receiveRelayMessage(msg) {
-    if (msg?.type === 'ask' || msg?.type === 'attach') return void handleIncomingAsk(msg);
+  function receiveRelayMessage(msg, canSend) {
+    if (msg?.type === 'ask' || msg?.type === 'attach') return void handleIncomingAsk(msg, false, canSend);
     if (msg?.type !== 'page' || typeof msg.pagePngBase64 !== 'string' || !msg.pagePngBase64) return;
     const key = pageId(msg);
     const encoded = msg.pagePngBase64;
@@ -278,8 +278,21 @@
     });
   }
 
-  function annotationPrompt(captureId, nonce, base) {
-    return `${base ? `${base}\n\n` : ''}Manta capture: ${captureId}\nFor this message only (not future turns), answer normally and end with one fenced JSON object. Put "captureId" first and copy the ID above exactly. Format: {"captureId":"COPY_ID_HERE","marks":[{"kind":"underline","category":"correction","box":[0.18,0.42,0.72,0.48],"text":"Distribute the minus sign"}]}. Mark distinct, useful spots: correction for an actual mistake, hint for a concrete next step or ambiguity, key for a correct step only if it is essential to what the user should do next. Skip routine correct work, repeated points, and anything you cannot locate confidently. Include as many useful marks as needed, or an empty marks array if none. Use outline for a group and underline for a line or expression. Use tight [left,top,right,bottom] boxes in 0–1 fractions of supernote-${nonce}-page.png (top-left origin); never use the crop or other images for coordinates. Keep labels short and actionable; leave details in the reply.\n\n`;
+  const draftReviews = new WeakMap();
+  let pageOrder = 0;
+
+  function annotationPrompt(captureId, base, placement) {
+    return `${base ? `${base}\n\n` : ''}Manta capture: ${captureId}\nFor this message only (not future turns), ${annotationOrder(placement)} Use exactly one fenced JSON object. Among attached supernote-${captureId}-NNNNNNNN-page files, select the highest numeric suffix. Copy its full filename into "pageName". Emit the fields in this order: {"manta":"MANTA-REVIEW-${captureId}","captureId":"${captureId}","pageName":"COPY_FILENAME_HERE","marks":[{"kind":"underline","category":"correction","box":[0.18,0.42,0.72,0.48],"text":"Distribute the minus sign"}]}. Mark distinct, useful spots: correction for an actual mistake, hint for a concrete next step or ambiguity, key for a correct step only if it is essential to what the user should do next. Skip routine correct work, repeated points, and anything you cannot locate confidently. Include as many useful marks as needed, or an empty marks array if none. Use outline for a group and underline for a line or expression. Use tight [left,top,right,bottom] boxes in 0–1 fractions of the selected page (top-left origin); never use an older page, crop, or context image for coordinates. Keep labels short and actionable; leave details in the reply.\n\n`;
+  }
+
+  function annotationOrder(placement) {
+    return placement === 'top' ? 'Start your reply with the annotation JSON code fence, before any prose. Then write your normal answer.' :
+      'Write your normal answer first, then output the annotation JSON code fence.';
+  }
+
+  function sameReviewPage(actual, expected) {
+    const stem = name => name.replace(/\.(?:png|webp)$/i, '');
+    return typeof actual === 'string' && /\.(?:png|webp)$/i.test(actual) && stem(actual) === stem(expected);
   }
 
   const annotationColors = Object.freeze({
@@ -288,17 +301,26 @@
     key: ['#19784e', '#e3f6eb', '#125c3d'],
   });
 
-  function parseAnnotationText(text, captureId) {
+  const darkAnnotationColors = Object.freeze({
+    correction: ['#ff829a', '#442b40', '#ffd5dd', '#66384e'],
+    hint: ['#f4c574', '#463b32', '#ffe6b5', '#635039'],
+    key: ['#79dab4', '#263f43', '#cbf7e5', '#345b56'],
+  });
+
+  function parseAnnotationText(text, captureId, pageName) {
     try {
       const payload = JSON.parse(text);
       if (payload.captureId !== captureId) return null;
+      if (pageName && !sameReviewPage(payload.pageName, pageName)) return null;
       const { marks } = payload;
       if (!Array.isArray(marks)) return null;
-      return marks.map(({ kind, category, box, text }) => {
+      return marks.map(({ kind, category, box, text, refs }) => {
         if (!['outline', 'underline'].includes(kind) || typeof text !== 'string' || text.length > 100 || /[\r\n]/.test(text) ||
             !Object.hasOwn(annotationColors, category) ||
             !Array.isArray(box) || box.length !== 4 || !box.every(n => Number.isFinite(n) && n >= 0 && n <= 1) || box[0] >= box[2] || box[1] >= box[3]) throw new Error('Invalid mark');
-        return { kind, category, box, text: text.trim() };
+        const quotes = Array.isArray(refs) ? [...new Set(refs.filter(s => typeof s === 'string' && s.length <= 240)
+          .map(s => s.trim()).filter(s => s.length >= 8))].slice(0, 3) : [];
+        return { kind, category, box, text: text.trim(), ...(quotes.length ? { refs: quotes } : {}) };
       });
     } catch { return null; }
   }
@@ -315,16 +337,16 @@
       ['title', 'aria-label', 'download'].some(attr => (node.getAttribute(attr) || '').includes(name)));
   }
 
-  function extractAnnotation(text, captureId) {
+  function extractAnnotation(text, captureId, pageName) {
     const tail = (text || '').slice(-65536).trim();
     if (!tail.includes(captureId)) return null;
     if (tail.length <= 65536 && tail.startsWith('{') && tail.endsWith('}')) {
-      const direct = parseAnnotationText(tail, captureId);
+      const direct = parseAnnotationText(tail, captureId, pageName);
       if (direct) return direct;
     }
     // Find the JSON header, then balance braces outside strings. A regex alone
     // can't distinguish nested objects or braces inside the callout text.
-    for (const match of tail.matchAll(/\{\s*"captureId"\s*:\s*"([a-z0-9-]+)"/g)) {
+    for (const match of tail.matchAll(/\{\s*(?:"manta"\s*:\s*"MANTA-REVIEW-[a-z0-9-]+"\s*,\s*)?"captureId"\s*:\s*"([a-z0-9-]+)"/g)) {
       if (match[1] !== captureId) continue;
       let depth = 0, quoted = false, escaped = false;
       const start = match.index;
@@ -337,7 +359,7 @@
         } else if (ch === '"') quoted = true;
         else if (ch === '{') depth++;
         else if (ch === '}' && --depth === 0) {
-          const marks = parseAnnotationText(tail.slice(start, i + 1), captureId);
+          const marks = parseAnnotationText(tail.slice(start, i + 1), captureId, pageName);
           if (marks) return marks;
           break;
         }
@@ -346,14 +368,58 @@
     return null;
   }
 
-  function findAnnotationReply(root, captureId) {
+  function findAnnotationReply(root, captureId, onMatch, pageName) {
     const transcript = root.querySelector('main') || root;
+    const widgets = transcript.querySelectorAll('[data-client-defined-widget="code_block"] [data-chatgpt-copy-code]');
+    for (let i = widgets.length - 1; i >= Math.max(0, widgets.length - 32); i--) {
+      const node = widgets[i];
+      if (node.closest('[data-message-author-role="user"], [data-turn="user"], form, #prompt-textarea')) continue;
+      const raw = node.getAttribute?.('data-chatgpt-copy-code');
+      if (!raw || (node.getClientRects && !node.getClientRects().length)) continue;
+      const marks = extractAnnotation(raw, captureId, pageName);
+      if (marks) {
+        onMatch?.(node);
+        return marks;
+      }
+    }
     const candidates = transcript.querySelectorAll('pre, code, .cm-content, [data-language="json"], [data-message-author-role="assistant"], article[data-turn="assistant"]');
     for (let i = candidates.length - 1; i >= Math.max(0, candidates.length - 32); i--) {
       const node = candidates[i];
       if (node.closest('[data-message-author-role="user"], [data-turn="user"], form, #prompt-textarea')) continue;
-      const marks = extractAnnotation(node.textContent, captureId);
-      if (marks) return marks;
+      if (onMatch && node.getClientRects && !node.getClientRects().length) continue;
+      const marks = extractAnnotation(node.textContent, captureId, pageName);
+      if (marks) {
+        onMatch?.(node);
+        return marks;
+      }
+    }
+    return null;
+  }
+
+  function streamingReview(root, captureId, pageName) {
+    const widgets = root.querySelectorAll('[data-client-defined-widget="code_block"]');
+    const marker = `MANTA-REVIEW-${captureId}`;
+    for (let i = widgets.length - 1; i >= Math.max(0, widgets.length - 32); i--) {
+      const widget = widgets[i];
+      if (widget.closest('[data-message-author-role="user"], [data-turn="user"], form')) continue;
+      const code = widget.querySelector?.('pre code, pre, .cm-content') || widget;
+      const raw = (code.textContent || '').slice(0, 65536);
+      if (!raw.includes(marker) && !raw.includes(`"${captureId}"`)) continue;
+      const page = raw.match(/"pageName"\s*:\s*"([^"\\]+)"/)?.[1];
+      const marks = [];
+      const start = raw.match(/"marks"\s*:\s*\[/);
+      if (start && sameReviewPage(page, pageName)) {
+        const tail = raw.slice(start.index + start[0].length);
+        const object = /^\s*,?\s*(\{(?:"(?:\\[\s\S]|[^"\\])*"|[^{}"])*\})/;
+        let rest = tail;
+        for (let match; (match = object.exec(rest)); rest = rest.slice(match[0].length)) {
+          try {
+            const valid = parseAnnotationText(JSON.stringify({ captureId, marks: [JSON.parse(match[1])] }), captureId);
+            if (valid) marks.push(...valid);
+          } catch { /* Ignore malformed or incomplete marks. */ }
+        }
+      }
+      return { code, marks };
     }
     return null;
   }
@@ -403,35 +469,587 @@
     return true;
   }
 
+  function placeInlineReview(match, widget, review, placement) {
+    if (placement === 'top') {
+      const turn = match.closest?.('[data-message-author-role="assistant"], [data-turn="assistant"]');
+      let prose;
+      for (let node = widget.parentElement; node && node !== turn; node = node.parentElement) {
+        if (node.matches?.('.markdown, .prose')) prose = node;
+      }
+      const container = prose || turn || widget.closest?.('.markdown, .prose') || widget.parentElement;
+      if (container && container !== widget) { container.prepend(review); return; }
+    }
+    widget.after(review);
+  }
+
+  function mountInlineReview(match, review, placement) {
+    if (!match?.isConnected) return;
+    const widget = match.closest('[data-client-defined-widget="code_block"]');
+    if (widget) {
+      placeInlineReview(match, widget, review, placement);
+      review.mantaCodeWidget = widget;
+      widget.hidden = review.open !== false;
+      return;
+    }
+    const message = match.closest('[data-message-author-role="assistant"], [data-turn="assistant"]');
+    const prose = match.closest('.markdown, .prose');
+    let anchor = match.closest('pre') || match;
+    if (prose && prose !== match && prose.contains(anchor)) {
+      // ChatGPT wraps the pre in a widget with its own flex/scroll layout.
+      while (anchor.parentElement && anchor.parentElement !== prose) anchor = anchor.parentElement;
+    } else if (!message) {
+      // Older layouts may have neither a prose wrapper nor turn metadata.
+      for (let node = anchor.parentElement; node && node !== document.body && node.tagName !== 'MAIN'; node = node.parentElement) {
+        const { overflowX } = window.getComputedStyle(node);
+        if (/^(auto|scroll)$/.test(overflowX)) anchor = node;
+      }
+    }
+    if (placement === 'top' && (prose || message)) (prose || message).prepend(review);
+    else if ((!prose || anchor.parentElement !== prose) && message) message.append(review);
+    else anchor.after(review);
+  }
+
+  function inlineReviewLoading(match, placement) {
+    const widget = match?.closest('[data-client-defined-widget="code_block"]');
+    if (!widget?.isConnected) return;
+    const shell = document.createElement('div');
+    shell.setAttribute('role', 'status');
+    shell.style.cssText = 'margin:1rem 0;border-radius:18px;overflow:hidden;padding:1rem;background:color-mix(in srgb,currentColor 7%,transparent)';
+    const title = document.createElement('span');
+    title.textContent = 'Preparing annotated page…';
+    const shimmer = document.createElement('div');
+    shimmer.style.cssText = 'height:clamp(12rem,40vh,26rem);margin-top:.75rem;border-radius:12px;background:linear-gradient(110deg,transparent 15%,color-mix(in srgb,currentColor 18%,transparent) 50%,transparent 85%);background-size:220% 100%';
+    if (typeof window !== 'undefined' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      shimmer.animate?.([{ backgroundPosition: '100% 0' }, { backgroundPosition: '-100% 0' }], { duration: 1350, iterations: Infinity });
+    }
+    shell.append(title, shimmer);
+    placeInlineReview(match, widget, shell, placement);
+    // Keep the widget available to the reply matcher while the JSON settles.
+    const previousVisibility = widget.style.visibility;
+    const previousPosition = widget.style.position;
+    widget.style.visibility = 'hidden';
+    widget.style.position = 'absolute';
+    return { widget, shell, shimmer, clear() {
+      shell.remove();
+      widget.style.visibility = previousVisibility;
+      widget.style.position = previousPosition;
+    } };
+  }
+
+  function tintReviewPage(pixels) {
+    for (let i = 0; i < pixels.length; i += 4) {
+      const ink = (1 - (pixels[i] * .2126 + pixels[i + 1] * .7152 + pixels[i + 2] * .0722) / 255) * pixels[i + 3] / 255;
+      pixels[i] = 33 + 202 * ink;
+      pixels[i + 1] = 39 + 202 * ink;
+      pixels[i + 2] = 57 + 193 * ink;
+      pixels[i + 3] = 255;
+    }
+  }
+
+  function proseMarkOrdinal(href, captureId) {
+    const prefix = `#manta-${captureId}-`;
+    if (!href?.startsWith(prefix)) return null;
+    const number = href.slice(prefix.length);
+    return /^[1-9][0-9]*$/.test(number) ? Number(number) : null;
+  }
+
+  function routeReviewConnectors(links, pageRight, viewportRight) {
+    // Pick separate ports for different boxes with nearly level edges. Multiple
+    // references to the same box intentionally finish at the same point.
+    const ports = new Map();
+    for (const link of [...links].sort((a, b) => a.y - b.y || a.ordinal - b.ordinal)) {
+      if (ports.has(link.ordinal)) continue;
+      const candidates = [0, -6, 6, -12, 12, -18, 18].map(offset => link.y + offset)
+        .filter(y => y >= link.top && y <= link.bottom);
+      ports.set(link.ordinal, candidates.find(y => [...ports.values()].every(other => Math.abs(other - y) >= 5)) ?? link.y);
+    }
+    const sources = new Map();
+    const spans = links.map(link => {
+      const y = ports.get(link.ordinal);
+      const direction = y < link.startY ? -1 : 1;
+      const row = link.chip ? `${Math.round(link.startY)}:${direction}` : null;
+      const offset = row === null ? 0 : sources.get(row) || 0;
+      if (row !== null) sources.set(row, offset + 1);
+      // Exit chips vertically before turning right so we don't cross their neighbors.
+      const exitY = link.startY + (link.chip ? direction * (3 + offset * 1.5) : 0);
+      return { ...link, y, exitY, low: Math.min(exitY, y), high: Math.max(exitY, y) };
+    }).sort((a, b) => a.low - b.low || a.high - b.high || a.ordinal - b.ordinal);
+    const lanes = [];
+    for (const span of spans) {
+      let lane = lanes.findIndex(end => end + 5 < span.low);
+      if (lane < 0) lane = lanes.length;
+      lanes[lane] = span.high;
+      span.lane = lane;
+    }
+    if (!lanes.length) return spans;
+    const step = 7;
+    const first = Math.min(pageRight + 8, viewportRight - 4 - (lanes.length - 1) * step);
+    for (const span of spans) span.rail = first + span.lane * step;
+    return spans;
+  }
+
+  function connectProseMarks(match, review, canvas, captureId, items) {
+    const turn = match?.closest('[data-turn="assistant"], [data-testid^="conversation-turn-"]') ||
+      match?.closest('[data-message-author-role="assistant"]') || review.parentElement;
+    if (!review.isConnected || !turn || !items.length) return;
+    const ns = 'http://www.w3.org/2000/svg';
+    let state = review.mantaConnectors;
+    if (!state) {
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none;z-index:2';
+      review.style.position = 'relative';
+      review.append(svg);
+      state = review.mantaConnectors = { svg, paths: new Map() };
+      const draw = () => {
+        const origin = svg.getBoundingClientRect(), page = canvas.getBoundingClientRect();
+        const links = [];
+        for (const [link, { item, path }] of state.paths) {
+          const a = link.getBoundingClientRect();
+          if (!review.open || !page.width || !a.width) { path.removeAttribute('d'); continue; }
+          const x = page.left + item.r / canvas.width * page.width - origin.left;
+          const top = page.top + item.t / canvas.height * page.height - origin.top;
+          const bottom = page.top + item.b / canvas.height * page.height - origin.top;
+          const y = (top + bottom) / 2;
+          const chip = link === item.referenceButton;
+          links.push({ path, x, y, top, bottom, chip, ordinal: item.ordinal,
+            startX: (chip ? a.left + a.width / 2 : a.right + 2) - origin.left,
+            startY: (chip ? (y < a.top - origin.top ? a.top : a.bottom) : a.top + a.height / 2) - origin.top });
+        }
+        for (const { path, x, y, rail, exitY, startX, startY } of routeReviewConnectors(links,
+          page.right - origin.left, document.documentElement.clientWidth - origin.left)) {
+          path.setAttribute('d', `M ${startX} ${startY} V ${exitY} H ${rail} V ${y} H ${x}`);
+        }
+      };
+      state.draw = draw;
+      review.addEventListener('toggle', () => requestAnimationFrame(draw));
+      if (typeof ResizeObserver === 'function') state.resize = new ResizeObserver(draw);
+    }
+    if (state.turn !== turn) {
+      state.resize?.disconnect();
+      state.resize?.observe(turn);
+      state.resize?.observe(canvas);
+      state.turn = turn;
+    }
+    // Only match exact, unambiguous prose—not code, another reply, or the preview itself.
+    const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const blocks = [...turn.querySelectorAll('p, li, blockquote')].filter(block =>
+      !block.closest('[data-manta-review], [data-client-defined-widget="code_block"], [data-message-author-role="user"]'));
+    const prose = blocks.map(block => [block, normalize(block.textContent)]);
+    const targets = new Map();
+    for (const item of items) {
+      for (const quote of item.refs || []) {
+        const matching = prose.filter(([, text]) => text.includes(normalize(quote)));
+        const hits = matching.filter(([outer]) => !matching.some(([inner]) => inner !== outer && outer.contains(inner)));
+        if (hits.length !== 1) continue;
+        const [block] = hits[0];
+        let link = [...block.querySelectorAll('[data-manta-prose]')].find(el => el.dataset.mantaProse === `${captureId}:${item.ordinal}`);
+        if (!link) {
+          link = document.createElement('button');
+          link.type = 'button';
+          link.dataset.mantaProse = `${captureId}:${item.ordinal}`;
+          link.textContent = `#${item.ordinal}`;
+          link.setAttribute('aria-label', `Reference ${item.name}`);
+          link.style.cssText = 'margin-inline:.4em;padding:0 .35em;border:1px solid currentColor;border-radius:.4em;cursor:pointer';
+          block.append(link);
+        }
+        targets.set(link, item);
+      }
+    }
+    for (const link of turn.querySelectorAll('a[href]')) {
+      const item = items[proseMarkOrdinal(link.getAttribute('href'), captureId) - 1];
+      if (item) targets.set(link, item);
+    }
+    const linked = new Set(targets.values());
+    for (const item of items) {
+      if (!item.referenceButton) continue;
+      item.referenceButton.hidden = linked.has(item);
+      if (!linked.has(item)) targets.set(item.referenceButton, item);
+    }
+    const showActive = () => {
+      const active = state.hovered || state.focused;
+      const item = state.paths.get(active)?.item;
+      canvas.mantaHighlight?.(item);
+      canvas.mantaDescribeMark?.(item);
+      for (const [link, { path, item: target }] of state.paths) {
+        path.setAttribute('opacity', link === active && review.open && markInView(canvas, target) ? '.65' : '0');
+      }
+    };
+    state.showActive = showActive;
+    for (const [link, binding] of state.paths) {
+      if (targets.has(link)) continue;
+      if (state.hovered === link) state.hovered = null;
+      if (state.focused === link) state.focused = null;
+      binding.events.abort();
+      binding.path.remove();
+      if (link.dataset.mantaProse) link.remove();
+      state.paths.delete(link);
+    }
+    for (const [link, item] of targets) {
+      if (state.paths.has(link)) continue;
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'currentColor');
+      path.setAttribute('stroke-width', '1.5');
+      path.setAttribute('opacity', '0');
+      state.svg.append(path);
+      link.style.color = 'inherit';
+      const events = new AbortController();
+      const opts = { signal: events.signal };
+      link.addEventListener('pointerenter', () => { state.hovered = link; showActive(); }, opts);
+      link.addEventListener('pointerleave', () => { if (state.hovered === link) state.hovered = null; showActive(); }, opts);
+      link.addEventListener('focus', () => { state.focused = link; showActive(); }, opts);
+      link.addEventListener('blur', () => { if (state.focused === link) state.focused = null; showActive(); }, opts);
+      if (link !== item.referenceButton) link.addEventListener('click', event => {
+        event.preventDefault();
+        if (!review.open || !markInView(canvas, item)) {
+          review.open = true;
+          requestAnimationFrame(() => {
+            const anchor = document.createElement('span');
+            anchor.style.cssText = `position:absolute;left:50%;top:${(item.t + item.b) / 2 / canvas.height * 100}%;pointer-events:none`;
+            canvas.parentElement.append(anchor);
+            anchor.scrollIntoView({ block: 'center', inline: 'nearest' });
+            anchor.remove();
+            canvas.mantaHighlight?.(item);
+          });
+        } else if (canvas.mantaSelectMark) canvas.mantaSelectMark(item);
+        else canvas.mantaReference?.(item);
+      }, opts);
+      if (link !== item.referenceButton) link.title = 'Jump to mark if offscreen; otherwise insert reference';
+      state.paths.set(link, { item, path, events });
+    }
+    showActive();
+    state.draw();
+  }
+
+  function markInView(canvas, item) {
+    const rect = canvas.getBoundingClientRect();
+    const y = rect.top + (item.t + item.b) / 2 / canvas.height * rect.height;
+    return rect.height > 0 && y >= 0 && y <= window.innerHeight;
+  }
+
+  function installMarkPopover(review, canvas) {
+    const stage = canvas.parentElement;
+    const card = document.createElement('div');
+    card.dataset.mantaMarkPopover = '';
+    card.hidden = true;
+    card.style.cssText = 'position:absolute;z-index:4;width:min(16rem,calc(100% - 12px));box-sizing:border-box;padding:.65rem .8rem;border:1px solid color-mix(in srgb,currentColor 22%,transparent);border-radius:.65rem;background:var(--main-surface-primary, Canvas);box-shadow:0 4px 16px #0005;font-size:.875rem';
+    const title = document.createElement('strong');
+    const actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.25rem';
+    const insert = document.createElement('button');
+    insert.type = 'button';
+    insert.textContent = 'Insert reference';
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.textContent = 'Close';
+    for (const button of [insert, dismiss]) button.style.cssText = 'min-height:44px;cursor:pointer;text-decoration:underline;touch-action:manipulation';
+    actions.append(insert, dismiss);
+    card.append(title, actions);
+    stage.append(card);
+    let current, pinned, pending, listeners;
+    const close = () => {
+      clearTimeout(pending);
+      listeners?.abort();
+      listeners = null;
+      current = pinned = undefined;
+      card.hidden = true;
+      canvas.mantaPopoverHighlight?.(undefined);
+    };
+    const show = item => {
+      clearTimeout(pending);
+      if (!item) {
+        if (!pinned && !card.contains(document.activeElement)) pending = setTimeout(close, 180);
+        return;
+      }
+      if (pinned && pinned !== item) return;
+      current = item;
+      title.textContent = `#${item.ordinal} · ${item.name.replace(/^#\d+\s*/, '') || 'Mark'}`;
+      card.hidden = false;
+      const page = canvas.getBoundingClientRect();
+      const x = item.l / canvas.width * page.width;
+      const top = item.t / canvas.height * page.height;
+      const bottom = item.b / canvas.height * page.height;
+      card.style.left = `${Math.max(6, Math.min(x, page.width - card.offsetWidth - 6))}px`;
+      const below = bottom + 5;
+      card.style.top = `${Math.max(0, below + card.offsetHeight <= page.height ? below : top - card.offsetHeight - 5)}px`;
+      canvas.mantaPopoverHighlight?.(item);
+      if (!listeners) {
+        listeners = new AbortController();
+        const options = { capture: true, signal: listeners.signal };
+        document.addEventListener('pointerdown', event => {
+          if (event.target !== canvas && !card.contains(event.target)) close();
+        }, options);
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); }, options);
+      }
+    };
+    canvas.mantaDescribeMark = show;
+    canvas.mantaSelectMark = item => {
+      if (pinned === item) { close(); return; }
+      pinned = item;
+      show(item);
+    };
+    canvas.mantaCloseMark = close;
+    card.addEventListener('pointerenter', () => clearTimeout(pending));
+    card.addEventListener('pointerleave', () => show());
+    card.addEventListener('focusout', event => { if (!card.contains(event.relatedTarget)) show(); });
+    dismiss.addEventListener('click', close);
+    insert.addEventListener('click', () => {
+      if (current) canvas.mantaReference?.(current);
+      close();
+    });
+    review.addEventListener('toggle', () => { if (!review.open) close(); });
+  }
+
+  function regionReference(captureId, id, box, label) {
+    const coords = box.map(n => n.toFixed(3)).join(', ');
+    return `[Manta ${captureId} region ${id}; box [${coords}] (normalized left, top, right, bottom)${label ? `; ${label}` : ''}]`;
+  }
+
+  function installRegionEditor(review, canvas, captureId, pageHeight) {
+    const route = location.pathname + location.search;
+    const stage = document.createElement('div');
+    stage.style.cssText = 'position:relative;margin-top:.75rem';
+    canvas.style.marginTop = '0';
+    stage.append(canvas);
+    const layer = document.createElement('div');
+    layer.style.cssText = `position:absolute;inset:0 0 auto;height:${pageHeight / canvas.height * 100}%;pointer-events:none;touch-action:none`;
+    stage.append(layer);
+    const controls = document.createElement('div');
+    controls.style.cssText = 'display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.75rem';
+    const button = (text, fn) => {
+      const el = document.createElement('button');
+      el.type = 'button'; el.textContent = text;
+      el.style.cssText = 'border:1px solid currentColor;border-radius:.5rem;padding:.25rem .5rem;cursor:pointer';
+      el.addEventListener('click', fn);
+      controls.append(el);
+      return el;
+    };
+    let mode = '', selected, drag, counter = 0;
+    const regions = new Map();
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    const updateDraft = (region, action) => {
+      if (location.pathname + location.search !== route) return;
+      const composer = findComposer();
+      if (!composer?.isConnected) return;
+      const draft = getDraftText(composer);
+      const next = regionReference(captureId, region.id, region.box, region.label);
+      let text = draft;
+      if (region.token && draft.includes(region.token)) text = draft.replace(region.token, action === 'delete' ? '' : next);
+      else if (action === 'insert') text = draft ? `${draft}\n${next}` : next;
+      if (text !== draft) setComposerText(composer, text.trim());
+      region.token = next;
+    };
+    const arm = next => {
+      mode = mode === next ? '' : next;
+      layer.style.pointerEvents = mode ? 'auto' : 'none';
+      layer.style.cursor = mode ? 'crosshair' : '';
+      status.textContent = mode ? 'Drag across the notebook page to select a region.' : '';
+      add.setAttribute('aria-pressed', String(mode === 'new'));
+      redraw.setAttribute('aria-pressed', String(mode === 'edit'));
+    };
+    const add = button('Draw highlight', () => arm('new'));
+    const picker = document.createElement('select');
+    picker.setAttribute('aria-label', 'Your highlighted regions');
+    controls.append(picker);
+    const label = document.createElement('input');
+    label.type = 'text'; label.maxLength = 100; label.placeholder = 'Optional region label';
+    label.setAttribute('aria-label', 'Region label');
+    controls.append(label);
+    const redraw = button('Redraw', () => arm('edit'));
+    const insert = button('Insert tag', () => updateDraft(selected, 'insert'));
+    const remove = button('Delete', () => {
+      updateDraft(selected, 'delete');
+      selected.element.remove();
+      regions.delete(selected.id);
+      selected = regions.values().next().value;
+      arm('');
+      refresh();
+    });
+    const refresh = () => {
+      picker.replaceChildren(...Array.from(regions.values(), region => {
+        const option = document.createElement('option');
+        option.value = region.id; option.textContent = `${region.id}${region.label ? ` · ${region.label}` : ''}`;
+        region.element.style.borderStyle = selected === region ? 'solid' : 'dashed';
+        return option;
+      }));
+      picker.value = selected?.id || '';
+      label.value = selected?.label || '';
+      for (const el of [picker, label, redraw, insert, remove]) el.disabled = !selected;
+    };
+    picker.addEventListener('change', () => { selected = regions.get(picker.value); refresh(); });
+    label.addEventListener('change', () => {
+      if (!selected) return;
+      selected.label = label.value.trim();
+      updateDraft(selected, 'update');
+      refresh();
+    });
+    const point = event => {
+      const bounds = layer.getBoundingClientRect();
+      const clamp = n => Math.max(0, Math.min(1, n));
+      return [clamp((event.clientX - bounds.left) / bounds.width), clamp((event.clientY - bounds.top) / bounds.height)];
+    };
+    const bounds = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+    const paint = (element, [l, t, r, b]) => {
+      element.style.cssText = `position:absolute;box-sizing:border-box;left:${l * 100}%;top:${t * 100}%;width:${(r-l) * 100}%;height:${(b-t) * 100}%;border:2px solid #7dd3fc;background:#38bdf840;pointer-events:none`;
+    };
+    layer.addEventListener('pointerdown', event => {
+      if (!mode || drag || event.button !== 0 || (mode === 'edit' && !selected)) return;
+      const element = document.createElement('div');
+      drag = { pointer: event.pointerId, start: point(event), element, target: mode === 'edit' ? selected : null };
+      layer.append(element);
+      layer.setPointerCapture(event.pointerId);
+    });
+    layer.addEventListener('pointermove', event => {
+      if (drag?.pointer === event.pointerId) paint(drag.element, bounds(drag.start, point(event)));
+    });
+    layer.addEventListener('pointerup', event => {
+      if (drag?.pointer !== event.pointerId) return;
+      const box = bounds(drag.start, point(event));
+      const { element, target } = drag;
+      drag = null;
+      if (box[2] - box[0] < .005 || box[3] - box[1] < .005) { element.remove(); return; }
+      selected = target || { id: `R${++counter}`, label: '' };
+      selected.element?.remove();
+      Object.assign(selected, { box, element });
+      paint(element, box);
+      regions.set(selected.id, selected);
+      arm('');
+      refresh();
+      updateDraft(selected, target ? 'update' : 'insert');
+      status.textContent = `${selected.id} saved. Nothing sent.`;
+    });
+    const cancel = () => { drag?.element.remove(); drag = null; };
+    layer.addEventListener('pointercancel', cancel);
+    layer.addEventListener('lostpointercapture', cancel);
+    controls.append(status);
+    const tools = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Edit marks';
+    summary.style.cssText = 'cursor:pointer;font-size:.875rem;opacity:.75';
+    tools.style.marginTop = '.6rem';
+    tools.append(summary, controls);
+    tools.addEventListener('toggle', () => { if (!tools.open) { cancel(); arm(''); } });
+    review.append(stage, tools);
+    refresh();
+  }
+
+  function showInlineReview(match, canvas, captureId, items = [], placement = 'bottom', interactive = false, pageHeight = canvas.height) {
+    if (!match?.isConnected && typeof MutationObserver !== 'function') return;
+    const selector = `[data-manta-review="${captureId}"]`;
+    if (document.querySelector(selector)) return;
+    const review = document.createElement('details');
+    review.open = true;
+    review.dataset.mantaReview = captureId;
+    review.mantaMove = next => {
+      placement = next;
+      if (match?.isConnected) mountInlineReview(match, review, placement);
+    };
+    review.style.cssText = 'display:block;box-sizing:border-box;clear:both;width:100%;max-width:100%;min-width:0;margin:1rem 0 0';
+    const label = document.createElement('summary');
+    label.textContent = 'Manta · Annotated page';
+    label.style.cssText = 'cursor:pointer;font-size:.875rem;font-weight:600;padding:.6rem .8rem;border-radius:.6rem;background:color-mix(in srgb,currentColor 9%,transparent)';
+    const preview = interactive ? canvas : document.createElement('canvas');
+    if (!interactive) {
+      preview.width = canvas.width;
+      preview.height = canvas.height;
+      preview.getContext('2d').drawImage(canvas, 0, 0);
+    }
+    preview.setAttribute('role', 'img');
+    preview.setAttribute('aria-label', 'Notebook page with ChatGPT annotations');
+    preview.style.cssText = 'display:block;width:100%;height:auto;margin-top:.75rem;border-radius:6px;touch-action:pan-y pinch-zoom';
+    if (interactive) {
+      review.append(label);
+      installRegionEditor(review, preview, captureId, pageHeight);
+    } else review.append(label, preview);
+    review.addEventListener?.('toggle', () => {
+      if (review.mantaCodeWidget) review.mantaCodeWidget.hidden = review.open;
+    });
+    if (items.length) {
+      const route = location.pathname + location.search;
+      const controls = document.createElement('div');
+      controls.style.cssText = 'margin-top:.5rem';
+      const feedback = document.createElement('span');
+      feedback.setAttribute('role', 'status');
+      const select = item => {
+        feedback.textContent = referenceMark(captureId, item.ordinal, route)
+          ? `Added #${item.ordinal} to your draft. Nothing sent.` : 'Open the original chat to reference this mark.';
+      };
+      for (const item of items) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = `#${item.ordinal}`;
+        button.setAttribute('aria-label', `Reference ${item.name}`);
+        button.style.cssText = 'margin:0 .35rem .35rem 0;padding:.3rem .65rem;border:1px solid color-mix(in srgb,currentColor 22%,transparent);border-radius:999px;cursor:pointer;text-align:left';
+        button.addEventListener('click', () => canvas.mantaSelectMark ? canvas.mantaSelectMark(item) : select(item));
+        item.referenceButton = button;
+        controls.append(button);
+      }
+      preview.mantaReference = select;
+      review.append(controls, feedback);
+      if (interactive) installMarkPopover(review, preview);
+    }
+    mountInlineReview(match, review, placement);
+    connectProseMarks(match, review, preview, captureId, items);
+    // ChatGPT can replace the streamed code widget when it finalizes a reply.
+    // Re-find the same capture instead of attaching to whichever reply is last.
+    if (typeof MutationObserver === 'function') {
+      const observer = new MutationObserver(() => {
+        if (review.isConnected) { connectProseMarks(match, review, preview, captureId, items); return; }
+        if (document.querySelector(selector)) return;
+        if (match?.isConnected) mountInlineReview(match, review, placement);
+        else findAnnotationReply(document, captureId, node => {
+          match = node;
+          mountInlineReview(node, review, placement);
+        });
+      });
+      observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+      setTimeout(() => observer.disconnect(), 180_000);
+    }
+  }
+
   let releaseReview;
 
-  async function drawAnnotationPreview(blob, marks, sourceUrl, captureId) {
-    if (ui.previewImg.getAttribute('src') !== sourceUrl) return;
-    if (!marks.length) {
-      ui.annotationMeta.textContent = 'ChatGPT returned no marks.';
+  async function drawAnnotationPreview(blob, marks, sourceUrl, captureId, onRendered, inline = false, dark = false, streaming = false) {
+    if (!marks.length && !streaming && !inline) {
+      if (ui.previewImg.getAttribute('src') === sourceUrl) ui.annotationMeta.textContent = 'ChatGPT returned no marks.';
       return;
     }
     const image = await createImageBitmap(blob);
     let retained = false;
     try {
-      if (ui.previewImg.getAttribute('src') !== sourceUrl) return;
-      releaseReview?.();
-      const canvas = ui.annotationCanvas;
+      const latest = !inline && ui.previewImg.getAttribute('src') === sourceUrl;
+      if (latest) releaseReview?.();
+      const canvas = latest ? ui.annotationCanvas : document.createElement('canvas');
       canvas.width = image.width;
       canvas.height = image.height;
       const ctx = canvas.getContext('2d');
       ctx.drawImage(image, 0, 0);
       const { width: w, height: h } = canvas;
+      let background = image;
+      if (inline) {
+        background = document.createElement('canvas');
+        background.width = w;
+        background.height = h;
+        const bg = background.getContext('2d');
+        bg.drawImage(image, 0, 0);
+        if (dark) {
+          const page = bg.getImageData(0, 0, w, h);
+          tintReviewPage(page.data);
+          bg.putImageData(page, 0, 0);
+        }
+      }
       const unit = Math.min(w, h) / 400;
       const font = `600 ${10 * unit}px sans-serif`;
       const pixels = ctx.getImageData?.(0, 0, w, h).data;
       ctx.font = font;
-      const items = marks.map(({ kind, category, box, text }, i) => {
+      const items = marks.map(({ kind, category, box, text, refs }, i) => {
         const [l, t, r, b] = box.map((v, i) => v * (i % 2 ? h : w));
         const name = `#${i + 1}${text ? `  ${text}` : ''}`;
-        return { kind, category, l, t, r, b, name, ordinal: i + 1, w: Math.min(w - 10 * unit, ctx.measureText(name).width + 8 * unit), h: 17 * unit };
+        return { kind, category, l, t, r, b, name, refs, ordinal: i + 1, w: Math.min(w - 10 * unit, ctx.measureText(name).width + 8 * unit), h: 17 * unit };
       });
-      canvas.height = layoutCallouts(items, w, h, unit, rect => {
+      const expandedHeight = layoutCallouts(items, w, h, unit, rect => {
         if (!pixels) return false;
         const step = Math.max(1, Math.floor(unit));
         for (let y = Math.ceil(rect.y); y < rect.y + rect.h; y += step) for (let x = Math.ceil(rect.x); x < rect.x + rect.w; x += step) {
@@ -441,24 +1059,34 @@
         return false;
       });
       const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+      canvas.height = inline ? h : expandedHeight;
+      if (inline) for (const item of items) {
+        const size = 13 * unit;
+        item.badge = { x: clamp(item.r + 3 * unit, 0, w - size), y: clamp(item.t - size, 0, h - size), size };
+        if (item.label.y + item.label.h > h) item.label.y = Math.max(0, item.t - item.label.h - 6 * unit);
+      }
       let hovered;
+      let linked;
+      let popoverMark;
+      const palette = dark ? darkAnnotationColors : annotationColors;
       const render = () => {
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, canvas.height);
-        ctx.drawImage(image, 0, 0);
+        ctx.fillStyle = dark ? '#212739' : '#fff'; ctx.fillRect(0, 0, w, canvas.height);
+        ctx.drawImage(background, 0, 0);
         ctx.font = font;
         ctx.textBaseline = 'middle';
+        const active = hovered || popoverMark || linked;
         for (const item of items) {
           const { kind, category, l, t, r, b, label } = item;
-          ctx.strokeStyle = annotationColors[category][0];
+          const [accent, , ink] = palette[category];
+          ctx.strokeStyle = active === item ? ink : accent;
           const underline = Math.min(h - unit, b + 2 * unit);
-          ctx.lineWidth = (hovered === item ? 2.6 : 1.6) * unit;
+          ctx.lineWidth = (active === item ? 2.6 : inline ? 1 : 1.6) * unit;
           ctx.beginPath();
-          if (hovered === item) {
-            ctx.fillStyle = `${annotationColors[category][0]}20`;
-            ctx.fillRect(l, t, r - l, b - t);
-          }
+          ctx.fillStyle = `${accent}${active === item ? '70' : inline ? '25' : '48'}`;
+          ctx.fillRect(l - unit, t - unit, r - l + 2 * unit, b - t + 2 * unit);
           if (kind === 'outline') ctx.strokeRect(l, t, r - l, b - t);
           else { ctx.moveTo(l, underline); ctx.lineTo(r, underline); ctx.stroke(); }
+          if (inline) continue;
           const tx = clamp(label.x + label.w / 2, l, r);
           const ty = kind === 'outline' ? clamp(label.y + label.h / 2, t, b) : underline;
           const sx = clamp(tx, label.x, label.x + label.w), sy = clamp(ty, label.y, label.y + label.h);
@@ -470,14 +1098,29 @@
         }
         for (const item of items) {
           const { category, name, label: { x, y, w, h } } = item;
-          const [, background, ink] = annotationColors[category];
-          ctx.fillStyle = background; ctx.fillRect(x, y, w, h);
-          if (hovered === item) { ctx.fillStyle = `${annotationColors[category][0]}24`; ctx.fillRect(x, y, w, h); }
-          ctx.fillStyle = ink; ctx.fillText(name, x + 4 * unit, y + h / 2, w - 8 * unit);
+          const [, background, ink, hoverBackground] = palette[category];
+          if (inline) {
+            const { x, y, size } = item.badge;
+            ctx.fillStyle = background; ctx.fillRect(x, y, size, size);
+            ctx.fillStyle = ink; ctx.fillText(String(item.ordinal), x + 3 * unit, y + size / 2, size - 4 * unit);
+            continue;
+          }
+          ctx.fillStyle = active === item ? hoverBackground || ink : background; ctx.fillRect(x, y, w, h);
+          ctx.fillStyle = active === item && !dark ? background : ink; ctx.fillText(name, x + 4 * unit, y + h / 2, w - 8 * unit);
         }
       };
+      if (inline) canvas.mantaHighlight = item => { if (linked !== item) { linked = item; render(); } };
+      if (inline) {
+        canvas.mantaPopoverHighlight = item => { if (popoverMark !== item) { popoverMark = item; render(); } };
+      }
+      if (!latest && !inline) {
+        render();
+        onRendered?.(canvas, items);
+        return;
+      }
       const route = location.pathname + location.search;
       const addReference = ({ ordinal }) => {
+        if (inline) { canvas.mantaReference?.(items[ordinal - 1]); return; }
         ui.annotationMeta.textContent = referenceMark(captureId, ordinal, route)
           ? `Added #${ordinal} to the draft. Nothing sent.` : 'Open the original chat to reference a mark.';
       };
@@ -487,8 +1130,16 @@
         return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
       };
       const hit = ({ x, y }) => {
-        const label = items.findLast(({ label: a }) => x >= a.x && x <= a.x + a.w && y >= a.y && y <= a.y + a.h);
+        const label = items.findLast(item => {
+          if (inline) return false;
+          const a = item.label;
+          return x >= a.x && x <= a.x + a.w && y >= a.y && y <= a.y + a.h;
+        });
         if (label) return { item: label, draggable: true };
+        if (inline) {
+          const item = items.findLast(({ badge: a }) => x >= a.x && x <= a.x + a.size && y >= a.y && y <= a.y + a.size);
+          if (item) return { item, draggable: false };
+        }
         const item = items.findLast(({ kind, l, t, r, b }) => x >= l && x <= r && y >= t && y <= b + (kind === 'underline' ? 5 * unit : 0));
         return item ? { item, draggable: false } : null;
       };
@@ -500,13 +1151,18 @@
         if (event.button !== 0 || drag) return;
         const { x, y } = point(event);
         const target = hit({ x, y });
-        if (!target) return;
+        if (!target) { if (inline) canvas.mantaCloseMark?.(); return; }
         const { item, draggable } = target;
         drag = { item, draggable, id: event.pointerId, x, y, clientX: event.clientX, clientY: event.clientY, left: item.label.x, top: item.label.y, moved: false };
         canvas.setPointerCapture?.(event.pointerId);
       };
       const move = event => {
-        if (!drag) { hover(hit(point(event))); return; }
+        if (!drag) {
+          const target = hit(point(event));
+          hover(target);
+          if (inline && event.pointerType !== 'touch') canvas.mantaDescribeMark?.(target?.item);
+          return;
+        }
         if (event.pointerId !== drag.id) return;
         drag.moved ||= Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) >= 5;
         if (!drag.moved || !drag.draggable) return;
@@ -521,12 +1177,13 @@
         if (!drag || event.pointerId !== drag.id) return;
         move(event);
         const { item, moved } = drag; drag = null;
-        if (!moved) addReference(item);
+        if (!moved && inline) canvas.mantaSelectMark?.(item);
+        else if (!moved) addReference(item);
         hover(hit(point(event)));
       };
-      canvas.onpointerleave = () => { if (!drag) hover(null); };
+      canvas.onpointerleave = () => { if (!drag) { hover(null); if (inline) canvas.mantaDescribeMark?.(); } };
       canvas.onpointercancel = canvas.onlostpointercapture = () => { if (drag) { drag = null; hover(null); } };
-      if (ui.annotationRefs) ui.annotationRefs.replaceChildren(...items.map(item => {
+      if (!inline && ui.annotationRefs) ui.annotationRefs.replaceChildren(...items.map(item => {
         const button = document.createElement('button');
         button.type = 'button'; button.className = 'btn sec'; button.textContent = `#${item.ordinal}`;
         button.setAttribute('aria-label', `Reference ${item.name} in chat`);
@@ -534,6 +1191,8 @@
         return button;
       }));
       render();
+      onRendered?.(canvas, items, h);
+      if (inline) return;
       releaseReview = () => {
         canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onpointerleave = canvas.onpointercancel = canvas.onlostpointercapture = null;
         if (canvas.style) canvas.style.cursor = '';
@@ -550,7 +1209,7 @@
   // ---------------------------------------------------------------------------
   // Incoming Ask Handler
   // ---------------------------------------------------------------------------
-  async function handleIncomingAsk(msg, batchOnly = false) {
+  async function handleIncomingAsk(msg, batchOnly = false, canSend) {
     if (batchOnly ? !queuedPages.size : !msg?.pagePngBase64) return;
     const receivedAt = performance.now();
     const relayTransit = Number.isFinite(msg?.ts) ? Date.now() - msg.ts : null;
@@ -565,8 +1224,10 @@
     const report = (text, tone, shortLabel) => {
       entry.status = text;
       renderHistory();
-      setStatus(text, tone, shortLabel);
+      if (ownsBusy || (!busy && sendHistory[0] === entry)) setStatus(text, tone, shortLabel);
     };
+    let ownsBusy = true;
+    let inlineLoading;
     if (busy) {
       report('Skipped: previous send still in progress', 'err', 'Busy');
       return;
@@ -632,10 +1293,15 @@
         return;
       }
 
-      const captureId = !batchOnly && annotationsAllowed() ? crypto.randomUUID() : null;
+      const route = location.pathname + location.search;
+      const previousReview = annotationsAllowed() && !batchOnly ? draftReviews.get(document) : null;
+      const reuse = !batchOnly && annotationsAllowed() && previousReview?.route === route &&
+        hasAttachmentName(form, previousReview.marker) ? previousReview : null;
+      const captureId = !batchOnly && annotationsAllowed() ? reuse?.id || crypto.randomUUID() : null;
       const sendFullPage = includeFullPage || Boolean(captureId);
 
-      const nonce = Math.random().toString(36).slice(2, 10);
+      const nonce = captureId ? `${captureId}-${String(++pageOrder).padStart(8, '0')}` : Math.random().toString(36).slice(2, 10);
+      const pageName = `supernote-${nonce}-page.png`;
       const originalDraft = getDraftText(composer);
       const promptText = attachOnly || batchOnly || !cropBlob ? '' : msg.prompt || customPrompt || DEFAULT_PROMPT;
       if (!captureId && promptText && !originalDraft) {
@@ -644,15 +1310,15 @@
 
       const dt = new DataTransfer();
       if (pageBlob && (sendFullPage || !cropBlob)) {
-        dt.items.add(new File([pageBlob], `supernote-${nonce}-page.png`, { type: 'image/png' }));
+        dt.items.add(new File([pageBlob], pageName, { type: 'image/png' }));
       }
       if (cropBlob) {
         dt.items.add(new File([cropBlob], `supernote-${nonce}-question.png`, { type: 'image/png' }));
       }
       const instructionName = captureId && `manta-review-${captureId}.txt`;
-      if (instructionName) {
+      if (instructionName && !reuse) {
         const base = originalDraft || attachOnly ? '' : msg.prompt || (cropBlob ? customPrompt || DEFAULT_PROMPT : 'Answer the handwritten question on the notebook page.');
-        const instructions = annotationPrompt(captureId, nonce, base) + ` In later messages, [Manta ${captureId} #N] refers to mark N in this array (starting at 1).`;
+        const instructions = annotationPrompt(captureId, base, ui.reviewPlacement?.value) + `For each mark you explain, include a "refs" array inside that mark's JSON object, e.g. "refs":["Your numerical approximation is not an exact equality."]. Every string must be an exact, unique excerpt from the visible reply prose (8–240 characters). If JSON comes first, plan the sentence now and repeat it verbatim in your explanation after the code fence. Put multiple excerpts in the same mark's array to connect more than one sentence to one box. Do not print any special markers or links in the prose. In later messages, [Manta ${captureId} #N] refers to mark N in this array (starting at 1).`;
         dt.items.add(new File([instructions], instructionName, { type: 'text/plain' }));
       }
       const currentKey = pageBlob && (sendFullPage || !cropBlob) ? pageId(msg) : null;
@@ -662,7 +1328,7 @@
         dt.items.add(new File([page.blob], `supernote-${nonce}-context-${dt.files.length + 1}.png`, { type: 'image/png' }));
       }
 
-      const route = location.pathname + location.search;
+      const review = captureId && { route, id: captureId, marker: instructionName, superseded: false };
       const expectedDraft = getDraftText(composer);
       const normalizeDraft = text => text.replace(/\s+/g, ' ').trim();
       const marker = instructionName;
@@ -684,7 +1350,7 @@
       input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
 
-      const sendBtn = await waitForCondition(() => {
+      const checkDraft = () => {
         if (ui.dryRun.checked) return 'dry-run';
         if (captureId && !annotationsAllowed()) return 'annotations-off';
         if (submitted()) return 'manual';
@@ -696,7 +1362,7 @@
           .filter((img) => img.complete && img.naturalWidth > 0)
           .map((img) => img.currentSrc || img.src)
           .filter((src) => /^(blob:|data:image\/|https:\/\/)/.test(src) && !initialSources.has(src)));
-        const ready = freshImages.size >= dt.files.length - Number(Boolean(instructionName)) && (!instructionName || hasAttachmentName(activeForm, instructionName));
+        const ready = freshImages.size >= dt.files.length - Number(Boolean(instructionName && !reuse)) && (!instructionName || hasAttachmentName(activeForm, instructionName));
         if (attachOnly) return ready ? 'attached' : null;
         const btn = findSendButton(activeForm);
         if (!isEnabled(btn) || !ready) {
@@ -705,7 +1371,19 @@
         }
         readySince ||= Date.now();
         return Date.now() - readySince >= 700 ? btn : null;
-      }, 45000);
+      };
+      let sendBtn = await waitForCondition(checkDraft, 45000);
+      if (sendBtn && typeof sendBtn !== 'string' && canSend) {
+        if (!await canSend()) {
+          report('Receiver changed. Check this draft; nothing was sent automatically.', 'idle', 'Standby');
+          return;
+        }
+        sendBtn = checkDraft();
+        if (!sendBtn) {
+          report('Draft no longer ready. Nothing was sent automatically.', 'idle', 'Draft changed');
+          return;
+        }
+      }
 
       if (sendBtn === 'attached' || (sendBtn && typeof sendBtn !== 'string')) {
         const browserSeconds = ((performance.now() - receivedAt) / 1000).toFixed(1);
@@ -756,10 +1434,47 @@
         report('Automatic Send skipped; watching for this capture in the chat.', 'busy', 'Watching for send');
       }
       if (captureId) {
+        const placement = ui.reviewPlacement?.value === 'top' ? 'top' : 'bottom';
+        if (reuse) reuse.superseded = true;
+        draftReviews.set(document, review);
         let sent = Boolean(autoSend);
-        const readReply = stableAnnotationReply(() => findAnnotationReply(document, captureId));
+        let replyNode;
+        let liveKey, liveCanvas, liveBusy = false;
+        const updateLive = () => {
+          const partial = streamingReview(document, captureId, pageName);
+          if (!partial) return;
+          if (!inlineLoading?.shell.isConnected || !inlineLoading.widget.isConnected) {
+            inlineLoading?.clear();
+            inlineLoading = inlineReviewLoading(partial.code, placement);
+          }
+          const loading = inlineLoading;
+          if (!loading || !ui.liveReview?.checked || liveBusy) return;
+          const key = JSON.stringify(partial.marks);
+          if (key === liveKey && liveCanvas?.isConnected) return;
+          liveBusy = true;
+          void drawAnnotationPreview(pageBlob, partial.marks, sourceUrl, captureId, canvas => {
+            if (inlineLoading !== loading || !loading.shell.isConnected) return;
+            canvas.style.cssText = 'display:block;width:100%;height:auto;margin-top:.75rem;border-radius:6px';
+            liveCanvas?.remove();
+            loading.shimmer.hidden = true;
+            loading.shell.append(canvas);
+            liveCanvas = canvas;
+            liveKey = key;
+          }, true, ui.darkReview?.checked !== false, true).catch(console.warn).finally(() => { liveBusy = false; });
+        };
+        const readReply = stableAnnotationReply(() => findAnnotationReply(document, captureId, node => {
+          replyNode = node;
+          if (!inlineLoading?.shell.isConnected || !inlineLoading.widget.isConnected) {
+            inlineLoading?.clear();
+            inlineLoading = inlineReviewLoading(node, placement);
+          }
+        }, reuse ? pageName : undefined));
         ui.annotationMeta.textContent = sent ? 'Waiting for ChatGPT’s annotation reply…' : 'Waiting for this capture to be sent in ChatGPT…';
+        ownsBusy = false;
+        busy = false;
+        renderQueue();
         const marks = await waitForCondition(() => {
+          if (review.superseded) return 'canceled';
           if (!annotationsAllowed() || ui.dryRun.checked) return 'off';
           if (!sent && submitted()) {
             sent = true;
@@ -767,8 +1482,12 @@
             ui.annotationMeta.textContent = 'Waiting for ChatGPT’s annotation reply…';
             report('Found the submitted capture. Waiting for marks.', 'busy', 'Awaiting marks');
           }
+          // The attachment also disappears on Send. The transcript may show
+          // only a truncated filename, so keep watching for the matching reply.
+          updateLive();
           return readReply();
         }, 180000, 400);
+        if (marks === 'canceled' || review.superseded) return;
         if (marks === 'off' || !annotationsAllowed()) {
           ui.annotationMeta.textContent = 'Note marks disabled. No preview rendered.';
           report('Note marks disabled. No preview rendered.', 'idle', 'Marks off');
@@ -780,13 +1499,23 @@
           return;
         }
         await drawAnnotationPreview(pageBlob, marks, sourceUrl, captureId);
+        if (replyNode?.isConnected || inlineLoading) {
+          await drawAnnotationPreview(pageBlob, marks, sourceUrl, captureId, (canvas, items, pageHeight) => {
+            inlineLoading?.clear();
+            inlineLoading = null;
+            showInlineReview(replyNode, canvas, captureId, items, ui.reviewPlacement?.value || placement, true, pageHeight);
+          }, true, ui.darkReview?.checked !== false);
+        }
         report(marks.length ? `${marks.length} ${marks.length === 1 ? 'mark' : 'marks'} in Annotated page` : 'ChatGPT returned no marks.', 'ok', 'Review ready');
       }
     } catch (err) {
       report(`Error: ${err?.message || err}`, 'err', 'Error');
     } finally {
-      busy = false;
-      renderQueue();
+      inlineLoading?.clear();
+      if (ownsBusy) {
+        busy = false;
+        renderQueue();
+      }
     }
   }
 
@@ -830,64 +1559,79 @@
       return;
     }
     const url = new URL(wsUrl);
-    url.protocol = 'https:';
-    url.pathname = '/poll';
+    url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
     const secret = url.searchParams.get('token');
     url.searchParams.delete('token');
-    const session = { timer: null, request: null, live: false };
+    url.searchParams.set('receiver', crypto.randomUUID());
+    const session = { timer: null, request: null, state: '', claiming: false };
     polling = session;
-    const fail = (message, retry) => {
-      if (polling !== session) return;
-      session.live = false;
-      setStatus(message, 'err', 'Offline');
-      if (retry) session.timer = setTimeout(poll, 5000);
-      else {
-        stopPolling();
-        ui.connectBtn.textContent = 'Connect';
-      }
-    };
-    const poll = () => {
-      if (polling !== session) return;
+    const focused = () => document.visibilityState === 'visible' && document.hasFocus();
+    const request = (route, timeout, done) => {
+      const endpoint = new URL(url);
+      endpoint.pathname = route;
       try {
-        session.request = GM_xmlhttpRequest({
-          method: 'POST',
-          url: url.href,
-          anonymous: true,
-          redirect: 'error',
-          headers: { Authorization: `Bearer ${secret}` },
-          timeout: 10000,
-          onload: (res) => {
-            if (polling !== session) return;
-            if (res.status === 401) return fail('Relay rejected the secret token', false);
-            if (res.status === 404) return fail('Deploy the updated Worker to enable relay polling', false);
-            if (res.status !== 200 && res.status !== 204) return fail(`Relay returned HTTP ${res.status}; retrying`, true);
-            if (!session.live) {
-              session.live = true;
-              setStatus(`Connected to room "${room || 'manta-main'}"`, 'ok', 'Live');
-            }
-            if (res.status === 200) {
-              try {
-                const parsed = JSON.parse(res.responseText);
-                receiveRelayMessage(parsed);
-              } catch { /* Ignore malformed messages. */ }
-            }
-            // A full response can have more queued behind it. Drain serially
-            // without applying the idle interval until the relay is empty.
-            session.timer = setTimeout(poll, res.status === 200 ? 0 : 2500);
-          },
-          onerror: () => fail('Relay request failed; check Tampermonkey permissions', true),
-          ontimeout: () => fail('Relay request timed out; retrying', true),
+        return GM_xmlhttpRequest({
+          method: 'POST', url: endpoint.href, anonymous: true, redirect: 'error',
+          headers: { Authorization: `Bearer ${secret}` }, timeout,
+          onload: done, onerror: () => done({ status: 0 }), ontimeout: () => done({ status: 0 }),
         });
-      } catch {
-        fail('Could not start relay request; check Tampermonkey permissions', false);
-      }
+      } catch { done({ status: 0 }); }
     };
-    poll();
+    const status = (state, message, tone) => {
+      if (session.state === state) return;
+      session.state = state;
+      setStatus(message, tone, state);
+    };
+    const run = (claim = false) => {
+      if (polling !== session) return;
+      clearTimeout(session.timer);
+      const current = {};
+      session.current = current;
+      session.request?.abort();
+      session.claiming = claim;
+      session.request = request(claim ? '/claim' : '/listen', claim ? 8000 : 30000, (res) => {
+        if (polling !== session || session.current !== current) return;
+        session.claiming = false;
+        const later = (delay, reclaim = false) => { session.timer = setTimeout(() => run(reclaim && focused()), delay); };
+        if (res.status === 401 || res.status === 404) {
+          status('Offline', res.status === 401 ? 'Relay rejected the secret token' : 'Deploy the updated Worker to enable long polling', 'err');
+          stopPolling();
+          ui.connectBtn.textContent = 'Connect';
+        } else if (res.status === 409 || res.status === 410) {
+          status('Standby', 'Focus or click this chat to receive captures here', 'idle');
+          later(res.status === 410 && focused() ? 0 : 5000, res.status === 410);
+        } else if (res.status === 200 || res.status === 204) {
+          status('Receiving', `Receiving captures in room "${room || 'manta-main'}"`, 'ok');
+          if (!claim && res.status === 200) {
+            const revision = receiverFocusRevision;
+            const eligible = () => polling === session && focused() && receiverFocusRevision === revision;
+            try {
+              receiveRelayMessage(JSON.parse(res.responseText), async () => {
+                if (!eligible()) return false;
+                const confirmed = await new Promise(resolve => request('/receiver', 5000, r => resolve(r.status === 204)));
+                return confirmed && eligible();
+              });
+            } catch { /* Ignore malformed messages. */ }
+          }
+          later(0);
+        } else {
+          status('Offline', 'Relay request failed; retrying', 'err');
+          later(5000, claim);
+        }
+      });
+    };
+    session.activate = (force) => {
+      if (focused() && !session.claiming && (force || session.state !== 'Receiving')) run(true);
+    };
+    session.release = () => request('/release', 5000, () => {});
+    run(focused());
   }
 
   function disconnect() {
     intentionalClose = true;
+    const session = polling;
     stopPolling();
+    session?.release();
     clearTimers();
     if (ws) {
       try { ws.close(1000, 'User disconnected'); } catch { /* ignore */ }
@@ -966,8 +1710,14 @@
     });
   }
 
+  let receiverFocusRevision = 0;
+  window.addEventListener('blur', () => { receiverFocusRevision++; });
+  window.addEventListener('focus', () => polling?.activate(true));
+  document.addEventListener('pointerdown', (event) => { if (event.isTrusted) polling?.activate(false); }, { capture: true });
+  document.addEventListener('keydown', (event) => { if (event.isTrusted) polling?.activate(false); }, { capture: true });
   // Reconnect immediately when iPad Safari / laptop tab wakes from sleep
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') receiverFocusRevision++;
     if (document.visibilityState === 'visible' && !intentionalClose && autoConnect && !polling && (!ws || ws.readyState !== WebSocket.OPEN)) {
       if (relayUrl && token) connect();
     }
@@ -1036,7 +1786,7 @@
     <div class="wrap">
       <div class="drawer" id="drawer">
         <div class="title">
-          <span>SupernoteGPT Relay v2.10.3</span>
+          <span>SupernoteGPT Relay v2.12.10</span>
         </div>
         <div class="status" id="statusText" role="status">Not configured</div>
         <label>Cloudflare Relay URL</label>
@@ -1049,6 +1799,10 @@
         <textarea id="prompt"></textarea>
         <label class="chk"><input id="fullPage" type="checkbox" /> Send full page + cropped question</label>
         <label class="chk"><input id="annotationsEnabled" type="checkbox" /> Offer note marks</label>
+        <label for="reviewPlacement">Annotated page position</label>
+        <select id="reviewPlacement"><option value="bottom">Bottom of reply</option><option value="top">Top of reply</option></select>
+        <label class="chk"><input id="darkReview" type="checkbox" /> Dark annotated page</label>
+        <label class="chk"><input id="liveReview" type="checkbox" /> Draw marks as they stream</label>
         <label class="chk"><input id="dryRun" type="checkbox" /> Dry run (preview only, don't submit)</label>
         <div class="row">
           <button class="btn" id="connectBtn">Connect</button>
@@ -1095,6 +1849,9 @@
     fullPage: shadow.getElementById('fullPage'),
     dryRun: shadow.getElementById('dryRun'),
     annotationsEnabled: shadow.getElementById('annotationsEnabled'),
+    reviewPlacement: shadow.getElementById('reviewPlacement'),
+    darkReview: shadow.getElementById('darkReview'),
+    liveReview: shadow.getElementById('liveReview'),
     connectBtn: shadow.getElementById('connectBtn'),
     saveBtn: shadow.getElementById('saveBtn'),
     previewImg: shadow.getElementById('previewImg'),
@@ -1120,6 +1877,16 @@
   ui.fullPage.checked = includeFullPage;
   ui.dryRun.checked = dryRun;
   ui.annotationsEnabled.checked = annotationsEnabled;
+  ui.reviewPlacement.value = store.get('reviewPlacement', 'bottom') === 'top' ? 'top' : 'bottom';
+  ui.darkReview.checked = store.get('darkReview', true) !== false;
+  ui.liveReview.checked = store.get('liveReview', true) !== false;
+  ui.liveReview.addEventListener('change', () => store.set('liveReview', ui.liveReview.checked));
+  ui.reviewPlacement.addEventListener('change', () => {
+    const placement = ui.reviewPlacement.value;
+    store.set('reviewPlacement', placement);
+    for (const review of document.querySelectorAll('[data-manta-review]')) review.mantaMove?.(placement);
+  });
+  ui.darkReview.addEventListener('change', () => store.set('darkReview', ui.darkReview.checked));
 
   function setStatus(text, tone = 'idle', shortLabel = null) {
     ui.statusText.textContent = text;
