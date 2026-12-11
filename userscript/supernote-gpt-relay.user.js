@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SupernoteGPT Relay (No Screen Mirroring)
 // @namespace    https://supernotegpt.local
-// @version      2.10.1
+// @version      2.10.3
 // @description  Receives Supernote captures for ChatGPT Web and previews annotated pages in the browser.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -825,7 +825,7 @@
 
   function connectPolling(wsUrl) {
     if (typeof GM_xmlhttpRequest !== 'function') {
-      setStatus('Firefox needs Tampermonkey HTTP permissions for the relay', 'err', 'Offline');
+      setStatus('Relay polling needs Tampermonkey HTTP permissions', 'err', 'Offline');
       ui.connectBtn.textContent = 'Connect';
       return;
     }
@@ -859,7 +859,7 @@
           onload: (res) => {
             if (polling !== session) return;
             if (res.status === 401) return fail('Relay rejected the secret token', false);
-            if (res.status === 404) return fail('Deploy the updated Worker to enable Firefox polling', false);
+            if (res.status === 404) return fail('Deploy the updated Worker to enable relay polling', false);
             if (res.status !== 200 && res.status !== 204) return fail(`Relay returned HTTP ${res.status}; retrying`, true);
             if (!session.live) {
               session.live = true;
@@ -916,7 +916,10 @@
     setStatus('Connecting to Cloudflare Relay...', 'busy', 'Connecting');
     ui.connectBtn.textContent = 'Disconnect';
 
-    if (/Firefox\//.test(navigator.userAgent)) {
+    // ChatGPT's CSP blocks page-context WebSockets to the relay in
+    // Chromium (and Firefox). GM_xmlhttpRequest runs outside the page
+    // CSP, so prefer the polling transport whenever it is available.
+    if (typeof GM_xmlhttpRequest === 'function') {
       connectPolling(wsUrl);
       return;
     }
@@ -975,7 +978,15 @@
   // ---------------------------------------------------------------------------
   const host = document.createElement('div');
   host.id = 'supernote-gpt-relay-host';
-  document.documentElement.appendChild(host);
+  function ensureHostMounted() {
+    if (host.isConnected) return;
+    const parent = document.body || document.documentElement;
+    if (parent) parent.appendChild(host);
+  }
+  ensureHostMounted();
+  // ChatGPT can replace the body (or prune a div appended directly to
+  // <html>) after the userscript runs. Re-mount the pill if it vanishes.
+  new MutationObserver(ensureHostMounted).observe(document.documentElement, { childList: true, subtree: true });
   const shadow = host.attachShadow({ mode: 'open' });
 
   shadow.innerHTML = `
@@ -1025,7 +1036,7 @@
     <div class="wrap">
       <div class="drawer" id="drawer">
         <div class="title">
-          <span>SupernoteGPT Relay v2.10.1</span>
+          <span>SupernoteGPT Relay v2.10.3</span>
         </div>
         <div class="status" id="statusText" role="status">Not configured</div>
         <label>Cloudflare Relay URL</label>

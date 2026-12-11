@@ -36,7 +36,7 @@ curl https://supernote-gpt-relay.<your-subdomain>.workers.dev/health
 
 ## Step 2 — Install the Userscript on iPad or Laptop
 
-1. Install `userscript/supernote-gpt-relay.user.js` in Tampermonkey. Firefox uses the userscript manager's HTTP API to reach the relay; allow `workers.dev` if prompted.
+1. Install `userscript/supernote-gpt-relay.user.js` in Tampermonkey. The script polls the relay via the userscript manager's HTTP API — ChatGPT's CSP blocks direct WebSockets in Chromium/Firefox — so allow `workers.dev` if prompted. In Brave, also enable **Allow User Scripts** for the manager (Extensions → details).
 2. Open `https://chatgpt.com/`.
 3. Tap the floating **Manta** pill → enter:
    - **Relay URL:** `https://supernote-gpt-relay.<your-subdomain>.workers.dev`
