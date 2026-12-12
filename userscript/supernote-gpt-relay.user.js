@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SupernoteGPT Relay (No Screen Mirroring)
 // @namespace    https://supernotegpt.local
-// @version      2.12.10
+// @version      2.13.0
 // @description  Receives Supernote captures for ChatGPT Web and previews annotated pages in the browser.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -60,6 +60,69 @@
   let saveFeedbackTimer = null;
   const queuedPages = new Map();
   const sendHistory = [];
+  const relayEvents = [];
+  function relayLog(event, id = '') {
+    const suffix = /^[a-z0-9-]{12,64}$/.test(id) ? ` ${id}` : '';
+    relayEvents.push(`${new Date().toISOString()} ${event}${suffix}`);
+    if (relayEvents.length > 80) relayEvents.shift();
+    ui.relayLog.textContent = relayEvents.join('\n');
+  }
+
+  // Reserve space and decode before ACK. Only confirmed transfers can edit
+  // the draft, and only one upload at a time may use the composer.
+  const inbox = [];
+  const accepted = new Set();
+  const MAX_WAITING_CAPTURES = 5;
+  const MAX_AUTO_SEND_DELAY = 15_000;
+
+  // Returns a single-use completion callback. A rejected lease releases the
+  // reserved slot; a confirmed one allows the upload loop to consume it.
+  function stageCapture(msg, canSend) {
+    if (!['attach', 'ask', 'page'].includes(msg?.type) || typeof msg.pagePngBase64 !== 'string' || !msg.pagePngBase64) throw Error('invalid');
+    const id = msg.deliveryId;
+    if (id && !/^[a-z0-9-]{12,64}$/.test(id)) throw Error('invalid');
+    if (id && accepted.has(id)) return () => relayLog('duplicate', id);
+    if (msg.type === 'page') {
+      const key = pageId(msg);
+      if (!queuedPages.has(key) && queuedPages.size >= 16) throw Error('full');
+      // Context pages are idempotent by page key and content fingerprint.
+      receiveRelayMessage(msg);
+      relayLog('context staged', id);
+      return () => {};
+    }
+    if (inbox.length >= MAX_WAITING_CAPTURES) throw Error('full');
+    const blob = base64ToBlob(msg.pagePngBase64, msg.mimeType || 'image/png');
+    if (!blob.size) throw Error('invalid');
+    const waitingBytes = inbox.reduce((total, item) => total + item.blob.size, 0);
+    if (waitingBytes + blob.size > 24 * 1024 * 1024) throw Error('full');
+    const item = { msg: { ...msg, pagePngBase64: undefined }, blob, canSend, received: Date.now(),
+      route: location.pathname + location.search, ready: false };
+    inbox.push(item);
+    relayLog('staged', id);
+    return (commit = true) => {
+      const index = inbox.indexOf(item);
+      if (index < 0) return;
+      if (!commit) inbox.splice(index, 1);
+      else {
+        if (id) {
+          accepted.add(id);
+          if (accepted.size > 128) accepted.delete(accepted.values().next().value);
+        }
+        item.ready = true;
+      }
+      drainInbox();
+    };
+  }
+
+  function drainInbox() {
+    if (busy || !inbox[0]?.ready) return;
+    const { msg, blob, canSend, route, received } = inbox.shift();
+    // Use relay and local durations, not a comparison of two devices' clocks.
+    // A delayed question can still be reviewed, but must not click Send.
+    const delayed = (msg.queuedMs || 0) + Date.now() - received > MAX_AUTO_SEND_DELAY || msg.attempt > 1;
+    const changed = route !== location.pathname + location.search;
+    void handleIncomingAsk(msg, false, changed || delayed ? async () => false : canSend, blob, drainInbox);
+  }
   const seenPages = new Map();
   const pageId = (msg) => JSON.stringify([msg.pageKey || msg.noteName, msg.pageNum]);
 
@@ -95,7 +158,7 @@
   }
 
   function receiveRelayMessage(msg, canSend) {
-    if (msg?.type === 'ask' || msg?.type === 'attach') return void handleIncomingAsk(msg, false, canSend);
+    if (msg?.type === 'ask' || msg?.type === 'attach') return stageCapture(msg, canSend)();
     if (msg?.type !== 'page' || typeof msg.pagePngBase64 !== 'string' || !msg.pagePngBase64) return;
     const key = pageId(msg);
     const encoded = msg.pagePngBase64;
@@ -106,10 +169,11 @@
       setStatus('Page queue full. Review or send queued pages before adding more.', 'err', 'Queue full');
       return;
     }
+    const blob = base64ToBlob(encoded);
     seenPages.delete(key);
     if (seenPages.size >= 128) seenPages.delete(seenPages.keys().next().value);
     seenPages.set(key, fingerprint);
-    queuedPages.set(key, { ...msg, blob: base64ToBlob(encoded), pagePngBase64: undefined });
+    queuedPages.set(key, { ...msg, blob, pagePngBase64: undefined });
     renderQueue();
   }
 
@@ -1209,8 +1273,8 @@
   // ---------------------------------------------------------------------------
   // Incoming Ask Handler
   // ---------------------------------------------------------------------------
-  async function handleIncomingAsk(msg, batchOnly = false, canSend) {
-    if (batchOnly ? !queuedPages.size : !msg?.pagePngBase64) return;
+  async function handleIncomingAsk(msg, batchOnly = false, canSend, stagedBlob, onIdle) {
+    if (batchOnly ? !queuedPages.size : !stagedBlob && !msg?.pagePngBase64) return;
     const receivedAt = performance.now();
     const relayTransit = Number.isFinite(msg?.ts) ? Date.now() - msg.ts : null;
     const attachOnly = !batchOnly && msg.type === 'attach';
@@ -1223,6 +1287,7 @@
     if (sendHistory.length > 30) sendHistory.pop();
     const report = (text, tone, shortLabel) => {
       entry.status = text;
+      if (msg?.deliveryId) relayLog(`draft: ${shortLabel}`, msg.deliveryId);
       renderHistory();
       if (ownsBusy || (!busy && sendHistory[0] === entry)) setStatus(text, tone, shortLabel);
     };
@@ -1238,7 +1303,7 @@
     renderQueue();
     try {
       report('Received page from Manta…', 'busy', 'Receiving');
-      const pageBlob = batchOnly ? null : base64ToBlob(msg.pagePngBase64, msg.mimeType || 'image/png');
+      const pageBlob = batchOnly ? null : stagedBlob || base64ToBlob(msg.pagePngBase64, msg.mimeType || 'image/png');
       let cropBlob = null;
       const eraserCapture = !batchOnly && msg.eraserCapture === true;
       let cropNote = eraserCapture ? ' · No pre-erase image' : '';
@@ -1375,7 +1440,7 @@
       let sendBtn = await waitForCondition(checkDraft, 45000);
       if (sendBtn && typeof sendBtn !== 'string' && canSend) {
         if (!await canSend()) {
-          report('Receiver changed. Check this draft; nothing was sent automatically.', 'idle', 'Standby');
+          report('Recovered capture or receiver changed. Check this draft; nothing was sent automatically.', 'idle', 'Check draft');
           return;
         }
         sendBtn = checkDraft();
@@ -1473,6 +1538,7 @@
         ownsBusy = false;
         busy = false;
         renderQueue();
+        if (onIdle) queueMicrotask(onIdle);
         const marks = await waitForCondition(() => {
           if (review.superseded) return 'canceled';
           if (!annotationsAllowed() || ui.dryRun.checked) return 'off';
@@ -1515,6 +1581,7 @@
       if (ownsBusy) {
         busy = false;
         renderQueue();
+        if (onIdle) queueMicrotask(onIdle);
       }
     }
   }
@@ -1550,6 +1617,7 @@
     if (!session) return;
     clearTimeout(session.timer);
     session.request?.abort();
+    session.cancelStage?.();
   }
 
   function connectPolling(wsUrl) {
@@ -1563,24 +1631,103 @@
     const secret = url.searchParams.get('token');
     url.searchParams.delete('token');
     url.searchParams.set('receiver', crypto.randomUUID());
-    const session = { timer: null, request: null, state: '', claiming: false };
+    const session = { timer: null, request: null, state: '', claiming: false, failures: 0, deadline: 0 };
     polling = session;
     const focused = () => document.visibilityState === 'visible' && document.hasFocus();
+    // Safari can lose the extension callback during a network transition.
+    // Whichever completes first (GM, cancellation, watchdog) owns settlement.
     const request = (route, timeout, done) => {
       const endpoint = new URL(url);
       endpoint.pathname = route;
+      if (route === '/listen') endpoint.searchParams.set('ack', '1');
+      if (route === '/ack') endpoint.searchParams.set('id', session.deliveryId);
+      let settled = false, req;
+      const finish = (res, reason) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        if (reason === 'watchdog' || reason === 'cancel') {
+          try { req?.abort?.(); } catch {}
+        }
+        if (reason === 'cancel') return;
+        relayLog(`${route} ${reason || Number(res.status)}`, route === '/ack' ? session.deliveryId : '');
+        done(res);
+      };
+      const watchdog = setTimeout(() => finish({ status: 0 }, 'watchdog'), timeout + 1000);
       try {
-        return GM_xmlhttpRequest({
+        req = GM_xmlhttpRequest({
           method: 'POST', url: endpoint.href, anonymous: true, redirect: 'error',
           headers: { Authorization: `Bearer ${secret}` }, timeout,
-          onload: done, onerror: () => done({ status: 0 }), ontimeout: () => done({ status: 0 }),
+          onload: res => finish(res), onerror: () => finish({ status: 0 }, 'error'),
+          onabort: () => finish({ status: 0 }, 'abort'), ontimeout: () => finish({ status: 0 }, 'timeout'),
         });
-      } catch { done({ status: 0 }); }
+      } catch { finish({ status: 0 }, 'exception'); }
+      return { abort: () => finish(null, 'cancel') };
     };
     const status = (state, message, tone) => {
       if (session.state === state) return;
       session.state = state;
       setStatus(message, tone, state);
+    };
+    const failed = () => {
+      if (++session.failures >= 3) status('Offline', 'Relay unreachable; retrying automatically', 'err');
+      else status('Reconnecting', 'Relay interrupted; retrying automatically', 'busy');
+    };
+    // Retry the same transfer, not /listen: an ACK may have reached the room
+    // even though its response never reached us. Do not inject twice.
+    const acknowledge = (id, commit) => {
+      session.deliveryId = id;
+      session.cancelStage = () => commit(false);
+      const send = () => {
+        if (polling !== session) return;
+        session.request = request('/ack', 4000, res => {
+          if (polling !== session) return;
+          if (!res.status || res.status >= 500 || res.status === 429) {
+            failed();
+            session.timer = setTimeout(send, 1000);
+            return;
+          }
+          session.deliveryId = null;
+          session.cancelStage = null;
+          if (res.status === 204) {
+            session.failures = 0;
+            status('Receiving', 'Relay transfer confirmed', 'ok');
+            commit();
+          } else {
+            commit(false);
+            relayLog('lease rejected', id);
+          }
+          session.timer = setTimeout(() => run(), 0);
+        });
+      };
+      send();
+    };
+    const receive = (text, later) => {
+      let msg;
+      try { msg = JSON.parse(text); } catch {
+        relayLog(`parse-error ${text?.length || 0} chars`);
+        status('Reconnecting', 'Incomplete capture; waiting for redelivery', 'busy');
+        return later(0);
+      }
+      const revision = receiverFocusRevision;
+      const eligible = () => polling === session && focused() && receiverFocusRevision === revision;
+      const canSend = async () => {
+        if (!eligible()) return false;
+        const confirmed = await new Promise(resolve => request('/receiver', 5000, r => resolve(r.status === 204)));
+        return confirmed && eligible();
+      };
+      if (!msg?.deliveryId) {
+        // Rolling upgrade: old Workers have no ACK endpoint.
+        try { receiveRelayMessage(msg, canSend); } catch { relayLog('legacy handler error'); }
+        return later(0);
+      }
+      let commit;
+      try { commit = stageCapture(msg, canSend); } catch (error) {
+        relayLog(error.message === 'full' ? 'queue full' : 'invalid capture', msg.deliveryId);
+        status('Retrying', 'Capture not staged; relay will retry. Check queue space.', 'busy');
+        return later(1000);
+      }
+      acknowledge(msg.deliveryId, commit);
     };
     const run = (claim = false) => {
       if (polling !== session) return;
@@ -1589,9 +1736,12 @@
       session.current = current;
       session.request?.abort();
       session.claiming = claim;
-      session.request = request(claim ? '/claim' : '/listen', claim ? 8000 : 30000, (res) => {
+      const timeout = claim ? 8000 : 25000;
+      session.deadline = Date.now() + timeout + 1000;
+      session.request = request(claim ? '/claim' : '/listen', timeout, (res) => {
         if (polling !== session || session.current !== current) return;
         session.claiming = false;
+        session.deadline = 0;
         const later = (delay, reclaim = false) => { session.timer = setTimeout(() => run(reclaim && focused()), delay); };
         if (res.status === 401 || res.status === 404) {
           status('Offline', res.status === 401 ? 'Relay rejected the secret token' : 'Deploy the updated Worker to enable long polling', 'err');
@@ -1601,27 +1751,20 @@
           status('Standby', 'Focus or click this chat to receive captures here', 'idle');
           later(res.status === 410 && focused() ? 0 : 5000, res.status === 410);
         } else if (res.status === 200 || res.status === 204) {
+          session.failures = 0;
           status('Receiving', `Receiving captures in room "${room || 'manta-main'}"`, 'ok');
-          if (!claim && res.status === 200) {
-            const revision = receiverFocusRevision;
-            const eligible = () => polling === session && focused() && receiverFocusRevision === revision;
-            try {
-              receiveRelayMessage(JSON.parse(res.responseText), async () => {
-                if (!eligible()) return false;
-                const confirmed = await new Promise(resolve => request('/receiver', 5000, r => resolve(r.status === 204)));
-                return confirmed && eligible();
-              });
-            } catch { /* Ignore malformed messages. */ }
-          }
+          if (!claim && res.status === 200) return receive(res.responseText, later);
           later(0);
         } else {
-          status('Offline', 'Relay request failed; retrying', 'err');
-          later(5000, claim);
+          failed();
+          later(session.failures === 1 ? 1000 : 5000, claim);
         }
       });
     };
     session.activate = (force) => {
-      if (focused() && !session.claiming && (force || session.state !== 'Receiving')) run(true);
+      if (!focused() || session.deliveryId) return;
+      const stale = session.deadline && Date.now() >= session.deadline;
+      if (stale || (!session.claiming && (force || (session.state !== 'Receiving' && session.state !== 'Retrying')))) run(true);
     };
     session.release = () => request('/release', 5000, () => {});
     run(focused());
@@ -1712,12 +1855,21 @@
 
   let receiverFocusRevision = 0;
   window.addEventListener('blur', () => { receiverFocusRevision++; });
-  window.addEventListener('focus', () => polling?.activate(true));
+  window.addEventListener('focus', () => polling?.activate(false));
+  window.addEventListener('online', () => polling?.activate(true));
+  window.addEventListener('pageshow', event => polling?.activate(event.persisted));
   document.addEventListener('pointerdown', (event) => { if (event.isTrusted) polling?.activate(false); }, { capture: true });
   document.addEventListener('keydown', (event) => { if (event.isTrusted) polling?.activate(false); }, { capture: true });
   // Reconnect immediately when iPad Safari / laptop tab wakes from sleep
+  let hiddenAt = 0;
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') receiverFocusRevision++;
+    if (document.visibilityState !== 'visible') {
+      receiverFocusRevision++;
+      hiddenAt = Date.now();
+    } else {
+      polling?.activate(Boolean(hiddenAt && Date.now() - hiddenAt >= 4000));
+      hiddenAt = 0;
+    }
     if (document.visibilityState === 'visible' && !intentionalClose && autoConnect && !polling && (!ws || ws.readyState !== WebSocket.OPEN)) {
       if (relayUrl && token) connect();
     }
@@ -1786,7 +1938,7 @@
     <div class="wrap">
       <div class="drawer" id="drawer">
         <div class="title">
-          <span>SupernoteGPT Relay v2.12.10</span>
+          <span>SupernoteGPT Relay v2.13.0</span>
         </div>
         <div class="status" id="statusText" role="status">Not configured</div>
         <label>Cloudflare Relay URL</label>
@@ -1828,6 +1980,11 @@
           <div id="historyEmpty" class="capture-meta">No sends yet</div>
           <ol id="history" class="capture-meta"></ol>
         </section>
+        <details class="captures">
+          <summary>Relay log</summary>
+          <button type="button" class="btn sec" id="copyRelayLog">Copy log</button>
+          <pre id="relayLog" class="capture-meta" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto"></pre>
+        </details>
       </div>
       <button type="button" class="pill" id="pill" aria-controls="drawer" aria-expanded="false">
         <span class="dot" id="dot"></span>
@@ -1867,6 +2024,7 @@
     queueCount: shadow.getElementById('queueCount'),
     sendQueued: shadow.getElementById('sendQueued'),
     history: shadow.getElementById('history'),
+    relayLog: shadow.getElementById('relayLog'),
     historyEmpty: shadow.getElementById('historyEmpty'),
   };
 
@@ -1888,6 +2046,19 @@
   });
   ui.darkReview.addEventListener('change', () => store.set('darkReview', ui.darkReview.checked));
 
+  shadow.getElementById('copyRelayLog').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    try {
+      await navigator.clipboard.writeText(relayEvents.join('\n'));
+      button.textContent = 'Copied';
+    } catch {
+      const selection = window.getSelection();
+      selection.selectAllChildren(ui.relayLog);
+      button.textContent = 'Select and copy log';
+    }
+    setTimeout(() => { button.textContent = 'Copy log'; }, 2000);
+  });
+
   function setStatus(text, tone = 'idle', shortLabel = null) {
     ui.statusText.textContent = text;
     ui.dot.className = `dot ${tone}`;
@@ -1904,6 +2075,10 @@
     dryRun = ui.dryRun.checked;
     if (JSON.stringify([relayUrl, room, token]) !== previousScope) {
       queuedPages.clear();
+      inbox.length = 0;
+      accepted.clear();
+      relayEvents.length = 0;
+      ui.relayLog.textContent = '';
       seenPages.clear();
       sendHistory.length = 0;
       renderHistory();
@@ -1935,7 +2110,7 @@
   });
   ui.sendQueued.addEventListener('click', () => {
     dryRun = ui.dryRun.checked;
-    void handleIncomingAsk(null, true);
+    void handleIncomingAsk(null, true, undefined, undefined, drainInbox);
   });
   shadow.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !ui.drawer.classList.contains('open')) return;

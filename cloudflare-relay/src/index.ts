@@ -19,11 +19,20 @@ export interface Env {
 
 interface PendingPayload {
   raw: string;
+  id: string;
+  key: string | null;
+  created: number;
   expiresAt: number;
+  attempts: number;
+  lease?: { receiver: string; until: number };
 }
 
 const MAX_PAYLOAD_BYTES = 12 * 1024 * 1024; // 12 MB safety cap
-const RECONNECT_BUFFER_MS = 15_000;
+const RECONNECT_BUFFER_MS = 180_000;
+const ACK_LEASE_MS = 12_000;
+const MAX_BUFFER = 32 * 1024 * 1024;
+const MAX_CAPTURES = 5;
+const MAX_CONTEXT_PAGES = 8;
 const LISTEN_MS = 20_000;
 const RECEIVER_LEASE_MS = 35_000;
 
@@ -91,10 +100,11 @@ export default {
 
 export class RelayRoom {
   private ctx: DurableObjectState;
-  private pending: PendingPayload | null = null;
-  private pendingPages = new Map<string, PendingPayload>();
+  private pending: PendingPayload[] = [];
+  private receipts = new Map<string, string>();
+  private events: object[] = [];
   private receiver: { id: string; expires: number } | null = null;
-  private listener: ((response: Response) => void) | null = null;
+  private listener: { ack: boolean; finish: (response: Response) => void } | null = null;
 
   private get receiverId(): string | null {
     return this.receiver && this.receiver.expires > Date.now() ? this.receiver.id : null;
@@ -107,28 +117,89 @@ export class RelayRoom {
     });
   }
 
-  private takePending(): PendingPayload | null {
-    this.prunePages();
-    const first = this.pendingPages.entries().next().value;
-    if (first) {
-      this.pendingPages.delete(first[0]);
-      return first[1];
+  private record(event: string, item?: PendingPayload, receiver = this.receiverId): void {
+    this.events.push({ ts: Date.now(), event, receiver: receiver?.slice(0, 8), deliveryId: item?.id, size: item?.raw.length });
+    if (this.events.length > 100) this.events.shift();
+  }
+
+  private prune(): void {
+    this.pending = this.pending.filter(item => {
+      if (item.expiresAt > Date.now()) return true;
+      this.record('expired', item);
+      return false;
+    });
+  }
+
+  // Only the head can be leased. Neither a legacy consumer nor a new owner
+  // may take it while a response is in flight.
+  private takePending(receiver?: string): Response | null {
+    this.prune();
+    const item = this.pending[0];
+    const now = Date.now();
+    if (!item || (item.lease && item.lease.until > now)) return null;
+    if (!receiver) {
+      this.pending.shift();
+      this.record('legacy-delivery', item);
+      return this.pollResponse(200, item.raw);
     }
-    const pending = this.pending;
-    this.pending = null;
-    return pending && pending.expiresAt > Date.now() ? pending : null;
+    item.lease = { receiver, until: now + ACK_LEASE_MS };
+    item.attempts++;
+    this.record(item.attempts > 1 ? 'retry' : 'leased', item);
+    // Both objects are serialized here, never raw request bodies. Join them
+    // without parsing and re-encoding a multi-MB base64 image on every retry.
+    const meta = JSON.stringify({ deliveryId: item.id, attempt: item.attempts, queuedMs: now - item.created });
+    return this.pollResponse(200, `${meta.slice(0, -1)},${item.raw.slice(1)}`);
   }
 
   private wakeReceiver(): void {
-    if (!this.receiverId || !this.listener) return;
-    const pending = this.takePending();
-    if (pending) this.listener(this.pollResponse(200, pending.raw));
+    if (!this.listener || !this.receiverId) return;
+    const response = this.takePending(this.listener.ack ? this.receiverId : undefined);
+    if (response) this.listener.finish(response);
   }
 
-  private prunePages(): void {
-    for (const [key, page] of this.pendingPages) {
-      if (page.expiresAt <= Date.now()) this.pendingPages.delete(key);
-    }
+  private acknowledge(receiver: string, id: string): Response {
+    // A lost ACK response must be safe to retry even after ownership changes.
+    // Only a receipt for this exact pair can bypass the current-owner check.
+    if (this.receipts.get(id) === receiver) return this.pollResponse(204);
+    if (this.receiverId !== receiver) return this.pollResponse(this.receiverId ? 409 : 410);
+    this.prune();
+    const item = this.pending[0];
+    if (!item || item.id !== id || item.lease?.receiver !== receiver) return this.pollResponse(409);
+    this.pending.shift();
+    this.receipts.set(id, receiver);
+    if (this.receipts.size > 128) this.receipts.delete(this.receipts.keys().next().value!);
+    this.record('acked', item);
+    this.wakeReceiver();
+    return this.pollResponse(204);
+  }
+
+  private listen(id: string, ack: boolean, signal: AbortSignal): Response | Promise<Response> {
+    this.receiver = { id, expires: Date.now() + RECEIVER_LEASE_MS };
+    this.listener?.finish(this.pollResponse(204));
+    if (signal.aborted) return this.pollResponse(204);
+    const pending = this.takePending(ack ? id : undefined);
+    if (pending) return pending;
+    this.record('listen');
+    return new Promise<Response>(resolve => {
+      const finish = (response: Response) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        if (this.listener?.finish === finish) this.listener = null;
+        resolve(response);
+      };
+      const abort = () => finish(this.pollResponse(204));
+      // No new send is needed for redelivery: wake the waiting poll when the
+      // head's lease expires, even if the rest of the room is completely idle.
+      const until = this.pending[0]?.lease?.until;
+      const wait = until ? Math.max(0, Math.min(LISTEN_MS, until - Date.now())) : LISTEN_MS;
+      const timer = setTimeout(() => {
+        if (this.listener?.finish !== finish) return;
+        this.wakeReceiver();
+        if (this.listener?.finish === finish) abort();
+      }, wait);
+      this.listener = { ack, finish };
+      signal.addEventListener('abort', abort, { once: true });
+    });
   }
 
   constructor(ctx: DurableObjectState) {
@@ -143,7 +214,7 @@ export class RelayRoom {
     if (expires !== null) await this.ctx.storage.setAlarm(expires);
   }
 
-  private async registerCapture(id: string): Promise<Response | null> {
+  private registerCapture(id: string): Response | null {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     sql.exec('DELETE FROM annotation_replies WHERE expires <= ?', now);
@@ -154,8 +225,11 @@ export class RelayRoom {
     if (!sql.exec('INSERT OR IGNORE INTO annotation_replies (id, expires) VALUES (?, ?)', id, expires).rowsWritten) {
       return jsonResponse({ ok: false, error: 'Capture already registered.' }, 409);
     }
-    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(expires);
     return null;
+  }
+
+  private async ensureAlarm(): Promise<void> {
+    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + REPLY_TTL_MS);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -164,7 +238,8 @@ export class RelayRoom {
     if (url.pathname === '/reply-capture' && request.method === 'POST') {
       const id = url.searchParams.get('captureId') || '';
       if (!CAPTURE_ID.test(id)) return jsonResponse({ ok: false, error: 'Invalid capture ID.' }, 400);
-      return await this.registerCapture(id) ?? jsonResponse({ ok: true }, 201);
+      await this.ensureAlarm();
+      return this.registerCapture(id) ?? jsonResponse({ ok: true }, 201);
     }
 
     if (url.pathname === '/reply' && (request.method === 'POST' || request.method === 'GET')) {
@@ -191,45 +266,36 @@ export class RelayRoom {
       return jsonResponse({ ok: true });
     }
 
-    if (request.method === 'POST' && ['/claim', '/listen', '/receiver', '/release'].includes(url.pathname)) {
+    if (request.method === 'GET' && url.pathname === '/events') {
+      this.prune();
+      return Response.json({ events: this.events, queued: this.pending.length, listening: !!this.listener,
+        receiver: this.receiverId?.slice(0, 8) }, { headers: { ...corsHeaders(), 'Cache-Control': 'no-store' } });
+    }
+
+    if (request.method === 'POST' && ['/claim', '/listen', '/receiver', '/release', '/ack'].includes(url.pathname)) {
       const id = url.searchParams.get('receiver') || '';
       if (!CAPTURE_ID.test(id)) return this.pollResponse(400);
       const owner = this.receiverId;
       if (url.pathname === '/claim') {
-        if (owner !== id) this.listener?.(this.pollResponse(409));
+        this.listener?.finish(this.pollResponse(owner === id ? 204 : 409));
+        this.record('claim', undefined, id);
         this.receiver = { id, expires: Date.now() + RECEIVER_LEASE_MS };
         return this.pollResponse(204);
       }
+      if (url.pathname === '/ack') return this.acknowledge(id, url.searchParams.get('id') || '');
       if (owner !== id) return this.pollResponse(owner ? 409 : 410);
       if (url.pathname === '/release') {
         this.receiver = null;
-        this.listener?.(this.pollResponse(410));
+        this.listener?.finish(this.pollResponse(410));
         return this.pollResponse(204);
       }
       if (url.pathname === '/receiver') return this.pollResponse(204);
-      this.receiver = { id, expires: Date.now() + RECEIVER_LEASE_MS };
-      this.listener?.(this.pollResponse(204));
-      const pending = this.takePending();
-      if (pending) return this.pollResponse(200, pending.raw);
-      return new Promise<Response>(resolve => {
-        const finish = (response: Response) => {
-          clearTimeout(timer);
-          request.signal.removeEventListener('abort', abort);
-          if (this.listener === finish) this.listener = null;
-          resolve(response);
-        };
-        const abort = () => finish(this.pollResponse(204));
-        const timer = setTimeout(abort, LISTEN_MS);
-        this.listener = finish;
-        request.signal.addEventListener('abort', abort, { once: true });
-        if (request.signal.aborted) abort();
-      });
+      return this.listen(id, url.searchParams.get('ack') === '1', request.signal);
     }
 
     if (url.pathname === '/poll' && request.method === 'POST') {
       if (this.receiverId) return this.pollResponse(409);
-      const pending = this.takePending();
-      return pending ? this.pollResponse(200, pending.raw) : this.pollResponse(204);
+      return this.takePending() ?? this.pollResponse(204);
     }
 
     if (url.pathname === '/ws') {
@@ -242,21 +308,12 @@ export class RelayRoom {
 
       // Hibernation API: idle browser sockets consume 0 duration billing
       this.ctx.acceptWebSocket(server, ['chatgpt']);
-      this.prunePages();
-      for (const [key, page] of this.pendingPages) {
-        try { server.send(page.raw); this.pendingPages.delete(key); } catch { break; }
-      }
-
-      // Flush a briefly buffered ask if the iPad/laptop was mid-reconnect
-      if (this.pending && Date.now() < this.pending.expiresAt) {
-        try {
-          server.send(this.pending.raw);
-          this.pending = null;
-        } catch {
-          // Leave pending for next socket
-        }
-      } else {
-        this.pending = null;
+      this.prune();
+      while (this.pending.length) {
+        const item = this.pending[0];
+        if (item.lease && item.lease.until > Date.now()) break;
+        try { server.send(item.raw); } catch { break; }
+        this.pending.shift();
       }
 
       return new Response(null, { status: 101, webSocket: client });
@@ -281,15 +338,15 @@ export class RelayRoom {
         return jsonResponse({ ok: false, error: 'Body must be valid JSON.' }, 400);
       }
 
+      if (!parsed || typeof parsed !== 'object') return jsonResponse({ error: 'Invalid payload.' }, 400);
       const type = parsed.type || 'ask';
-      const canAnnotate = (type === 'ask' || type === 'attach') && typeof parsed.pagePngBase64 === 'string' && parsed.pagePngBase64.length > 0;
-      const captureId = canAnnotate
+      if (typeof type !== 'string' || !['ask', 'attach', 'page'].includes(type) ||
+          typeof parsed.pagePngBase64 !== 'string' || !parsed.pagePngBase64) {
+        return jsonResponse({ error: 'Expected a page, attach or ask with an image.' }, 400);
+      }
+      const captureId = type !== 'page'
         ? (typeof parsed.captureId === 'string' && CAPTURE_ID.test(parsed.captureId) ? parsed.captureId : crypto.randomUUID())
         : null;
-      if (captureId !== null) {
-        const error = await this.registerCapture(captureId);
-        if (error) return error;
-      }
       const envelope = JSON.stringify({
         type,
         seq: parsed.seq ?? Date.now(),
@@ -306,6 +363,23 @@ export class RelayRoom {
         preErasePngBase64: typeof parsed.preErasePngBase64 === 'string' ? parsed.preErasePngBase64 : undefined,
       });
 
+      const key = type === 'page' ? JSON.stringify([String(parsed.pageKey ?? parsed.noteName).slice(0, 160), parsed.pageNum]) : null;
+      if (captureId) await this.ensureAlarm();
+      this.prune();
+      const replace = key === null ? undefined : this.pending.find(p => p.key === key && !p.lease);
+      const count = this.pending.filter(p => (p.key === null) === (key === null)).length;
+      const size = this.pending.reduce((n, p) => n + p.raw.length, envelope.length) - (replace?.raw.length || 0);
+      const limit = key === null ? MAX_CAPTURES : MAX_CONTEXT_PAGES;
+      if ((!replace && count >= limit) || size > MAX_BUFFER) {
+        this.record('queue-full');
+        return jsonResponse({ ok: false, error: 'Receiver queue full; retry shortly.' }, 429);
+      }
+      // Register and reserve in one turn so a full queue never burns a capture ID.
+      if (captureId !== null) {
+        const error = this.registerCapture(captureId);
+        if (error) return error;
+        this.receipts.delete(captureId);
+      }
       const sockets = this.receiverId ? [] : this.ctx.getWebSockets('chatgpt');
       let delivered = 0;
 
@@ -319,35 +393,23 @@ export class RelayRoom {
       }
 
       if (delivered === 0) {
-        if (parsed.type === 'page') {
-          this.prunePages();
-          const key = JSON.stringify([String(parsed.pageKey ?? parsed.noteName).slice(0, 160), parsed.pageNum]);
-          if (!this.pendingPages.has(key) && this.pendingPages.size >= 8) {
-            return jsonResponse({ ok: false, error: 'Page queue full; keep the browser connected.' }, 429);
-          }
-          this.pendingPages.set(key, { raw: envelope, expiresAt: Date.now() + 60_000 });
-          this.wakeReceiver();
-          return jsonResponse({ ok: true, delivered: 0, queued: true }, 202);
-        }
-        // Hold briefly in RAM in case iPad Safari is waking up and reconnecting
-        this.pending = { raw: envelope, expiresAt: Date.now() + RECONNECT_BUFFER_MS };
+        const created = Date.now();
+        const item = { id: captureId ?? crypto.randomUUID(), raw: envelope, key, created,
+          attempts: 0, expiresAt: created + RECONNECT_BUFFER_MS };
+        if (replace) this.pending[this.pending.indexOf(replace)] = item;
+        else this.pending.push(item);
+        this.record('accepted', item);
         this.wakeReceiver();
-        return jsonResponse({
-          ok: true,
-          delivered: 0,
-          queued: true,
-          message: 'No ChatGPT tab connected yet; buffered for 15s.',
-        }, 202);
+        return jsonResponse({ ok: true, delivered: 0, queued: true, deliveryId: item.id }, 202);
       }
 
-      if (parsed.type !== 'page') this.pending = null;
       return jsonResponse({ ok: true, delivered, queued: false });
     }
 
     if (url.pathname === '/status') {
       const clients = this.ctx.getWebSockets('chatgpt').length;
-      this.prunePages();
-      return jsonResponse({ ok: true, clients, hasPending: this.pendingPages.size > 0 || Boolean(this.pending && Date.now() < this.pending.expiresAt) });
+      this.prune();
+      return jsonResponse({ ok: true, clients, hasPending: this.pending.length > 0 });
     }
 
     return jsonResponse({ ok: false, error: 'Not found.' }, 404);

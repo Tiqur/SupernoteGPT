@@ -13,7 +13,7 @@ function harness() {
   const messages = [];
   let timerId = 0;
   const context = vm.createContext({
-    URL, crypto, polling: null, room: 'test', ui: { connectBtn: {} }, setStatus() {},
+    URL, crypto, polling: null, room: 'test', ui: { connectBtn: {} }, setStatus() {}, relayLog() {},
     document: { visibilityState: 'visible', hasFocus: () => true }, receiverFocusRevision: 0,
     receiveRelayMessage: (payload) => messages.push(payload),
     setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
@@ -73,10 +73,26 @@ test('standby retries without claiming until the tab is activated', () => {
 test('poll delays after server errors and ignores a response after disconnect', () => {
   const relay = harness();
   relay.respond(500);
-  relay.next(5000);
+  relay.next(1000);
   relay.stop();
   assert.equal(relay.requests.at(-1).aborted, true);
   relay.respond(200, { type: 'ask' });
   assert.equal(relay.messages.length, 0);
   assert.equal(relay.timers.size, 0);
+});
+
+test('focus leaves a healthy poll alone and a spontaneous abort schedules exactly one retry', () => {
+  const relay = harness();
+  relay.respond(204);
+  relay.next(0);
+  const listen = relay.requests.at(-1);
+  relay.activate();
+  assert.equal(listen.aborted, false);
+  listen.options.onabort();
+  listen.options.ontimeout();
+  relay.respond(200, { type: 'ask' });
+  assert.equal(relay.messages.length, 0);
+  relay.next(1000);
+  assert.equal(relay.requests.length, 3);
+  assert.equal(new URL(relay.requests.at(-1).options.url).pathname, '/listen');
 });

@@ -73,7 +73,13 @@ For a whole-page question, tap **Attach Page** in the NOTE toolbar (no lasso nee
 2. Edit a different page in the same notebook, return to the original page, and do another lasso send. **Send history** should list the full page, the question crop, and the edited page. Dry run will keep the edited page in the browser queue instead of submitting it.
 3. The Manta toast reports scan and context export/upload time. **Send history** reports the separate wait for ChatGPT's attachments. On large notebooks, the scan can still take time; turn off **Include edited pages** for the quickest lasso send.
 
-Run the local polling regression test with `nix develop path:. --command node --test tests/relay-poll.test.cjs`. The explicit `path:.` also works with Nix versions that cannot read SHA-256 Git repositories.
+### Delivery and recovery (v2.13.0)
+
+Deploy the Worker first, then update the userscript and reload ChatGPT. HTTP 202 means the relay accepted a capture. It does not confirm a browser attachment. Polling clients opt into acknowledged delivery. The browser decodes and stages the capture before acknowledging, retries lost confirmations, and processes uploads one at a time. Retried or delayed (over 15 seconds in queue) questions require manual Send. Older clients and WebSockets still use best-effort delivery.
+
+The room buffers up to five captures plus eight edited context pages, with a shared size limit and three-minute expiry. Full queues return 429. Images and recent diagnostics stay in memory: a room restart can discard pending transfers, and reloading the tab clears staged items. Keep the tab open until **Attached** or **Submitted** appears. Use **Manta → Relay log → Copy log** for browser events. Authenticated `GET /events?room=manta-main` returns recent relay events keyed by delivery ID. Pass the bearer token in the Authorization header.
+
+After installing the Worker dependencies, run `nix develop path:. --command node --test tests/*.test.cjs` for the regression suite. The explicit `path:.` also works with Nix versions that cannot read SHA-256 Git repositories.
 
 ## Native annotations (not enabled)
 
