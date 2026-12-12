@@ -1,6 +1,7 @@
 import { PluginCommAPI, PluginDocAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import type { RelayConfig } from './config';
 import type { NormalizedRect } from './gesture';
+import { log, upload } from './network';
 
 export interface SendResult {
   ok: boolean;
@@ -28,13 +29,8 @@ function pageKey(filePath: string): string {
 }
 
 export async function queueSnapshot(config: RelayConfig, page: Snapshot): Promise<void> {
-  const endpoint = `${config.relayUrl.replace(/\/+$/, '')}/send?room=${encodeURIComponent(config.room)}`;
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.token}` },
-    body: JSON.stringify({ type: 'page', pageKey: pageKey(page.filePath), noteName: basename(page.filePath), pageNum: page.pageIndex + 1, pagePngBase64: page.pagePngBase64 }),
-  });
-  if (!response.ok) throw new Error(`Page queue returned HTTP ${response.status}`);
+  await upload(config, JSON.stringify({ type: 'page', pageKey: pageKey(page.filePath), noteName: basename(page.filePath),
+    pageNum: page.pageIndex + 1, pagePngBase64: page.pagePngBase64 }), 'Context');
 }
 export function resetSnapshot(): void {
   snapshot = null;
@@ -110,7 +106,8 @@ async function exportPage(config: RelayConfig, { filePath, pageIndex }: Omit<Sna
     ? await PluginFileAPI.generateNotePng({ notePath: filePath, page: pageIndex, times: 1, pngPath, type: 1 })
     : await PluginDocAPI.generateCurrentDocImage(pageIndex, pngPath, { width: config.screenWidth, height: config.screenHeight }, 0)) as SdkResult<boolean>;
   if (!result?.success || result.result !== true) throw new Error(result?.error?.message || 'Page image export failed.');
-  return readLocalFileAsBase64(pngPath);
+  try { return await readLocalFileAsBase64(pngPath); }
+  catch { throw new Error('Could not read local PNG.'); }
 }
 
 async function readPageFingerprints(filePath: string): Promise<Map<number, string>> {
@@ -140,6 +137,7 @@ export async function captureAndSendToRelay(
   const startedAt = Date.now();
   const seq = ++seqCounter;
   const captureId = `${startedAt.toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  log(`${selection ? 'Lasso' : 'Attach'} ${captureId}`);
 
   if (!config.relayUrl || !config.token) {
     return {
@@ -169,6 +167,7 @@ export async function captureAndSendToRelay(
   const pageNum = pageIndex + 1;
   progress('Exporting page');
   const pagePngBase64 = await exportPage(config, { filePath, pageIndex }, 'send.png');
+  log(`PNG ready (${Date.now() - startedAt}ms)`);
   const baselineKey = JSON.stringify([config.relayUrl, config.room, filePath]);
   let nextBaseline: Map<number, string> | undefined;
   let contextNote = ' · edited pages off';
@@ -220,16 +219,7 @@ export async function captureAndSendToRelay(
       contextNote = ` · edit scan failed: ${error instanceof Error ? error.message : 'unknown error'}`;
     }
   }
-  const endpoint = `${config.relayUrl.replace(/\/+$/, '')}/send?room=${encodeURIComponent(config.room)}`;
-
-  progress('Uploading to relay');
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.token}`,
-    },
-    body: JSON.stringify({
+  const body = await upload(config, JSON.stringify({
       type: selection ? 'ask' : 'attach',
       pageKey: pageKey(filePath),
       seq,
@@ -240,13 +230,7 @@ export async function captureAndSendToRelay(
       prompt: selection ? config.prompt : undefined,
       mimeType: 'image/png',
       pagePngBase64,
-    }),
-  });
-
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(body?.error || `Relay returned HTTP ${response.status}`);
-  }
+  }), 'Capture');
 
   const delivered = Number(body?.delivered ?? 0);
   const queued = Boolean(body?.queued);

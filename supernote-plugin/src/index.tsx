@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Image, Pressable, Switch, Text, ToastAndroid, View } from 'react-native';
+import { Image, Pressable, ScrollView, Switch, Text, ToastAndroid, View } from 'react-native';
 import { PluginCommAPI, PluginManager } from 'sn-plugin-lib';
 import { loadRelayConfig } from './config';
 import { captureAndSendToRelay } from './capture';
+import { checkNetwork, log, logLines, watchLog } from './network';
 
 const SEND_BUTTON_ID = 101;
 const ATTACH_BUTTON_ID = 102;
@@ -20,6 +21,14 @@ function notify(text: string): void {
   try { ToastAndroid.show(`GPT Relay: ${text}`, ToastAndroid.LONG); } catch { /* Best effort. */ }
 }
 
+async function permissions(): Promise<void> {
+  for (const permission of ['plugin.permission.FILE:READ', 'plugin.permission.FILE:WRITE', 'plugin.permission.INTERNET']) {
+    if (await PluginManager.hasPermission(permission) === 1) continue;
+    const result = await PluginManager.requestPermission(permission);
+    if (result !== 1 && result !== 2) throw new Error(`Permission not granted: ${permission.split('.').pop()}`);
+  }
+}
+
 async function sendCapture(attachOnly: boolean): Promise<void> {
   if (sending) return;
   sending = true;
@@ -30,15 +39,13 @@ async function sendCapture(attachOnly: boolean): Promise<void> {
       if (!result.success || !result.result) throw new Error('Select handwritten strokes with the lasso first.');
       selection = result.result;
     }
-    for (const permission of ['plugin.permission.FILE:READ', 'plugin.permission.FILE:WRITE', 'plugin.permission.INTERNET']) {
-      if (await PluginManager.hasPermission(permission) === 1) continue;
-      const result = await PluginManager.requestPermission(permission);
-      if (result !== 1 && result !== 2) throw new Error(`Permission not granted: ${permission.split('.').pop()}`);
-    }
+    await permissions();
     const config = await loadRelayConfig();
-    const result = await captureAndSendToRelay({ ...config, includeEditedPages: includeEditedOverride ?? config.includeEditedPages }, selection, () => {});
+    const result = await captureAndSendToRelay({ ...config, includeEditedPages: includeEditedOverride ?? config.includeEditedPages }, selection, log);
+    log(`Accepted in ${result.elapsedMs}ms`);
     notify(result.message);
   } catch (error) {
+    log(error instanceof Error && error.message === 'Could not read local PNG.' ? error.message : 'Send failed. See last step below.');
     notify(error instanceof Error ? error.message : 'Could not export page');
   } finally {
     sending = false;
@@ -51,6 +58,7 @@ export function initSupernoteGptPlugin(): void {
   PluginManager.registerConfigButtonListener({
     async onClick() {
       try {
+        await permissions();
         const configured = includeEditedOverride ?? (await loadRelayConfig()).includeEditedPages;
         updateSettings(configured);
         if (!await PluginManager.showPluginView()) notify('Could not open settings');
@@ -81,6 +89,11 @@ export function initSupernoteGptPlugin(): void {
 
 export default function App() {
   const [value, setValue] = useState(settingsValue);
+  const [lines, setLines] = useState(logLines.slice());
+  useEffect(() => {
+    setLines(logLines.slice());
+    return watchLog(() => setLines(logLines.slice()));
+  }, []);
   useEffect(() => {
     setSettingsView = setValue;
     setValue(settingsValue);
@@ -89,7 +102,7 @@ export default function App() {
   if (value === null) return null;
   return (
     <View style={{ flex: 1, backgroundColor: '#fff', padding: 32 }}>
-      <Text style={{ color: '#000', fontSize: 24 }}>GPT Relay settings</Text>
+      <Text style={{ color: '#000', fontSize: 24 }}>GPT Relay settings · 1.0.17</Text>
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginVertical: 20 }}>
         <Text style={{ color: '#000', fontSize: 18 }}>Include edited pages</Text>
         <Switch accessibilityLabel="Include edited pages" value={value} onValueChange={(enabled) => {
@@ -98,6 +111,16 @@ export default function App() {
         }} />
       </View>
       <Text style={{ color: '#000' }}>Session only. The first send records a baseline. Later sends include edits in that notebook.</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginVertical: 16 }}>
+        <Text style={{ color: '#000', fontSize: 20 }}>Relay logs</Text>
+        <Pressable accessibilityRole="button" style={{ borderWidth: 1, padding: 12 }} onPress={() => {
+          void loadRelayConfig().then(checkNetwork).catch(() => log('Check failed. Verify configuration.'));
+        }}><Text style={{ color: '#000', fontSize: 18 }}>Check network</Text></Pressable>
+      </View>
+      <ScrollView style={{ flex: 1 }}>
+        {!lines.length && <Text style={{ color: '#000' }}>No attempts yet. Checks do not send notes.</Text>}
+        <Text selectable style={{ color: '#000', fontSize: 17, lineHeight: 25 }}>{lines.join('\n')}</Text>
+      </ScrollView>
       <Pressable accessibilityRole="button" style={{ paddingVertical: 20 }} onPress={() => {
         updateSettings(null);
         void PluginManager.closePluginView().catch(console.error);
