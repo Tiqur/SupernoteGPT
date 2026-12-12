@@ -86,6 +86,39 @@ async function run() {
   preview.mantaSelectMark(items[0]);
   document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, pointerType:'touch' }));
   check(card.hidden, 'outside tap dismisses the popover');
+  // Hold hover across a streamed text change. A popover that rewrites its own
+  // title on every mutation can starve the event loop indefinitely.
+  first.dispatchEvent(new PointerEvent('pointerenter'));
+  document.querySelector('#second').append(' More text.');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  check(!card.hidden && card.querySelector('strong').textContent.startsWith('#1'), 'hover settles');
+  review.closest('article').remove();
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  check(preview.width === 0 && card.hidden && !review.mantaConnectors.paths.size, 'detached review cleanup');
+
+  const original = document.createElement('canvas');
+  original.width = 400; original.height = 500;
+  original.getContext('2d').fillRect(10, 20, 40, 30);
+  const blob = await new Promise(resolve => original.toBlob(resolve));
+  const anchor = document.querySelector('#unrelated');
+  await drawAnnotationPreview(blob, marks, 'fixture', id, (surface, labels, height) => {
+    showInlineReview(anchor, surface, id, labels, 'bottom', true, height);
+  }, true, true);
+  const surface = document.querySelector('[data-manta-review] canvas');
+  const before = surface.toDataURL(), height = surface.offsetHeight;
+  const spacer = document.createElement('div');
+  spacer.style.height = '4000px';
+  document.body.append(spacer);
+  const until = async predicate => {
+    for (let i = 0; i < 60 && !predicate(); i++) await new Promise(resolve => setTimeout(resolve, 30));
+    check(predicate(), 'viewport transition');
+  };
+  window.scrollTo(0, document.body.scrollHeight);
+  await until(() => surface.width === 0);
+  check(height > 0 && surface.offsetHeight === height, 'offscreen layout stable');
+  window.scrollTo(0, 0);
+  await until(() => surface.width === 400);
+  check(surface.toDataURL() === before, 'restored pixels differ');
 }
 run().then(() => 'MANTA_BROWSER_PASS', error => 'MANTA_BROWSER_FAIL: ' + error.message + '\\n' + error.stack)
   .then(result => fetch('/result', { method:'POST', body:result }));`;
@@ -117,7 +150,7 @@ const finish = async () => {
       timer = setTimeout(() => reject(new Error(`Browser fixture timed out. ${stderr}`)), 15000);
     });
     assert.equal(result, 'MANTA_BROWSER_PASS');
-    console.log('Browser fixture passed: prose links, collapse, popover selection, explicit insertion, and touch dismissal.');
+    console.log('Browser fixture passed: links, popover, hover, cleanup and full-resolution scroll restoration.');
   } finally {
     clearTimeout(timer);
     server.closeAllConnections();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SupernoteGPT Relay (No Screen Mirroring)
 // @namespace    https://supernotegpt.local
-// @version      2.13.0
+// @version      2.13.1
 // @description  Receives Supernote captures for ChatGPT Web and previews annotated pages in the browser.
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -10,10 +10,14 @@
 // @grant        GM_xmlhttpRequest
 // @connect      workers.dev
 // @run-at       document-idle
+// @noframes
 // ==/UserScript==
 
 (() => {
   'use strict';
+
+  // A second injection must not start another receiver in the same document.
+  if (window.top !== window.self || document.getElementById('supernote-gpt-relay-host')) return;
 
   const DEFAULT_PROMPT =
     "Answer the user's handwritten question shown in the cropped image, using the full notebook page for context.";
@@ -190,6 +194,7 @@
 
   async function cropAndLabelQuestion(pageBlob, bbox, afterErase = null, padFrac = 0.03) {
     const bitmap = await createImageBitmap(pageBlob);
+    let canvas, comparison;
     try {
       const sx = Math.floor(Math.max(0, bbox.left - padFrac) * bitmap.width);
       const sy = Math.floor(Math.max(0, bbox.top - padFrac) * bitmap.height);
@@ -201,7 +206,7 @@
       const bannerH = 44;
       const outW = Math.max(sw, 440);
       const outH = sh + bannerH;
-      const canvas = document.createElement('canvas');
+      canvas = document.createElement('canvas');
       canvas.width = outW;
       canvas.height = outH;
       const ctx = canvas.getContext('2d');
@@ -230,7 +235,7 @@
         const after = await createImageBitmap(afterErase);
         try {
           if (after.width !== bitmap.width || after.height !== bitmap.height) throw new Error('Page size changed during capture');
-          const comparison = document.createElement('canvas');
+          comparison = document.createElement('canvas');
           comparison.width = w;
           comparison.height = h;
           const comparisonCtx = comparison.getContext('2d');
@@ -261,6 +266,8 @@
         )
       );
     } finally {
+      if (canvas) canvas.width = 0;
+      if (comparison) comparison.width = 0;
       bitmap.close();
     }
   }
@@ -325,12 +332,17 @@
   }
 
   function waitForCondition(checkFn, timeoutMs = 25000, pollMs = 150) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const first = checkFn();
       if (first) return resolve(first);
       const started = Date.now();
       const iv = setInterval(() => {
-        const val = checkFn();
+        let val;
+        try { val = checkFn(); } catch (error) {
+          clearInterval(iv);
+          reject(error);
+          return;
+        }
         if (val) {
           clearInterval(iv);
           resolve(val);
@@ -594,6 +606,7 @@
     widget.style.visibility = 'hidden';
     widget.style.position = 'absolute';
     return { widget, shell, shimmer, clear() {
+      shell.querySelector?.('canvas')?.mantaRelease?.();
       shell.remove();
       widget.style.visibility = previousVisibility;
       widget.style.position = previousPosition;
@@ -671,7 +684,7 @@
         for (const [link, { item, path }] of state.paths) {
           const a = link.getBoundingClientRect();
           if (!review.open || !page.width || !a.width) { path.removeAttribute('d'); continue; }
-          const x = page.left + item.r / canvas.width * page.width - origin.left;
+          const x = page.left + item.r / (canvas.mantaPageWidth || canvas.width) * page.width - origin.left;
           const top = page.top + item.t / canvas.height * page.height - origin.top;
           const bottom = page.top + item.b / canvas.height * page.height - origin.top;
           const y = (top + bottom) / 2;
@@ -828,10 +841,11 @@
       }
       if (pinned && pinned !== item) return;
       current = item;
-      title.textContent = `#${item.ordinal} · ${item.name.replace(/^#\d+\s*/, '') || 'Mark'}`;
+      const text = `#${item.ordinal} · ${item.name.replace(/^#\d+\s*/, '') || 'Mark'}`;
+      if (title.textContent !== text) title.textContent = text;
       card.hidden = false;
       const page = canvas.getBoundingClientRect();
-      const x = item.l / canvas.width * page.width;
+      const x = item.l / (canvas.mantaPageWidth || canvas.width) * page.width;
       const top = item.t / canvas.height * page.height;
       const bottom = item.b / canvas.height * page.height;
       card.style.left = `${Math.max(6, Math.min(x, page.width - card.offsetWidth - 6))}px`;
@@ -999,6 +1013,36 @@
     refresh();
   }
 
+  // One observer per document. Ignore edits inside our own UI: reapplying the
+  // active mark can otherwise mutate the popover and trigger itself forever.
+  const reviewWatchers = new Set();
+  let reviewObserver;
+  function updateReviews(records = []) {
+    const changes = records.filter(({ target }) => {
+      const element = target.nodeType === 1 ? target : target.parentElement;
+      return !element?.closest('[data-manta-review]');
+    });
+    if (records.length && !changes.length) return;
+    for (const update of reviewWatchers) update(changes);
+  }
+
+  function watchReview(refresh) {
+    if (!reviewObserver) {
+      reviewObserver = new MutationObserver(updateReviews);
+      reviewObserver.observe(document.documentElement || document.body, { childList: true, characterData: true, subtree: true });
+    }
+    reviewWatchers.add(refresh);
+    return () => {
+      reviewWatchers.delete(refresh);
+      if (!reviewWatchers.size) {
+        reviewObserver.disconnect();
+        reviewObserver = null;
+        pageVisibility?.disconnect();
+        pageVisibility = null;
+      }
+    };
+  }
+
   function showInlineReview(match, canvas, captureId, items = [], placement = 'bottom', interactive = false, pageHeight = canvas.height) {
     if (!match?.isConnected && typeof MutationObserver !== 'function') return;
     const selector = `[data-manta-review="${captureId}"]`;
@@ -1056,24 +1100,91 @@
     }
     mountInlineReview(match, review, placement);
     connectProseMarks(match, review, preview, captureId, items);
+    preview.mantaWatchVisibility?.();
     // ChatGPT can replace the streamed code widget when it finalizes a reply.
     // Re-find the same capture instead of attaching to whichever reply is last.
     if (typeof MutationObserver === 'function') {
-      const observer = new MutationObserver(() => {
-        if (review.isConnected) { connectProseMarks(match, review, preview, captureId, items); return; }
-        if (document.querySelector(selector)) return;
-        if (match?.isConnected) mountInlineReview(match, review, placement);
-        else findAnnotationReply(document, captureId, node => {
-          match = node;
-          mountInlineReview(node, review, placement);
+      let removalTimer;
+      const dispose = () => {
+        if (review.isConnected) return;
+        unwatch();
+        preview.mantaCloseMark?.();
+        const state = review.mantaConnectors;
+        state?.resize?.disconnect();
+        state?.paths.forEach(({ events }, link) => {
+          events.abort();
+          if (link.dataset.mantaProse) link.remove();
         });
+        state?.paths.clear();
+        if (review.mantaCodeWidget && !document.querySelector(selector)) review.mantaCodeWidget.hidden = false;
+        preview.mantaRelease?.();
+        preview.width = 0;
+      };
+      const unwatch = watchReview(changes => {
+        if (!review.isConnected && !document.querySelector(selector)) {
+          if (match?.isConnected) mountInlineReview(match, review, placement);
+          else findAnnotationReply(document, captureId, node => {
+            match = node;
+            mountInlineReview(node, review, placement);
+          });
+        }
+        if (!review.isConnected) {
+          // Allow a streamed widget replacement, but don't pin a departed chat.
+          removalTimer ??= setTimeout(dispose, 1000);
+          return;
+        }
+        const remounted = removalTimer != null;
+        if (remounted) { clearTimeout(removalTimer); removalTimer = null; }
+        const turn = review.mantaConnectors?.turn;
+        if (remounted || !turn?.isConnected || changes.some(({ target }) => turn.contains(target))) {
+          connectProseMarks(match, review, preview, captureId, items);
+        }
       });
-      observer.observe(document.body, { childList: true, characterData: true, subtree: true });
-      setTimeout(() => observer.disconnect(), 180_000);
+      if (!review.isConnected) removalTimer = setTimeout(dispose, 1000);
     }
   }
 
   let releaseReview;
+
+  // Two full-size RGBA surfaces per inline page can exhaust Safari's canvas
+  // budget. Keep the compressed source and the page's CSS footprint instead
+  // when far offscreen. A late decode must not resurrect a discarded review.
+  let pageVisibility;
+  function updatePageVisibility(entries) {
+    for (const entry of entries) entry.target.mantaVisible?.(entry.isIntersecting).catch(console.warn);
+  }
+
+  function manageReviewPixels(canvas, background, blob, paint) {
+    const width = canvas.width;
+    let generation = 0;
+    const clear = () => {
+      generation++;
+      canvas.width = background.width = 0;
+    };
+    canvas.mantaRelease = () => {
+      pageVisibility?.unobserve(canvas);
+      canvas.mantaVisible = null;
+      clear();
+    };
+    if (typeof IntersectionObserver !== 'function') return;
+    canvas.mantaWatchVisibility = () => {
+      canvas.mantaPageWidth = width;
+      canvas.style.aspectRatio = `${width} / ${canvas.height}`;
+      canvas.mantaVisible = async visible => {
+        if (!visible) return clear();
+        if (canvas.width) return;
+        const revision = ++generation;
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (revision !== generation) return;
+          background.width = canvas.width = width;
+          paint(bitmap);
+        } finally { bitmap.close(); }
+      };
+      pageVisibility ??= new IntersectionObserver(updatePageVisibility, { rootMargin: '600px 0px' });
+      pageVisibility.observe(canvas);
+    };
+  }
 
   async function drawAnnotationPreview(blob, marks, sourceUrl, captureId, onRendered, inline = false, dark = false, streaming = false) {
     if (!marks.length && !streaming && !inline) {
@@ -1092,21 +1203,24 @@
       ctx.drawImage(image, 0, 0);
       const { width: w, height: h } = canvas;
       let background = image;
-      if (inline) {
-        background = document.createElement('canvas');
-        background.width = w;
-        background.height = h;
+      const paintBackground = bitmap => {
         const bg = background.getContext('2d');
-        bg.drawImage(image, 0, 0);
+        bg.drawImage(bitmap, 0, 0);
         if (dark) {
           const page = bg.getImageData(0, 0, w, h);
           tintReviewPage(page.data);
           bg.putImageData(page, 0, 0);
         }
+      };
+      if (inline) {
+        background = document.createElement('canvas');
+        background.width = w;
+        background.height = h;
+        paintBackground(image);
       }
       const unit = Math.min(w, h) / 400;
       const font = `600 ${10 * unit}px sans-serif`;
-      const pixels = ctx.getImageData?.(0, 0, w, h).data;
+      let pixels = ctx.getImageData?.(0, 0, w, h).data;
       ctx.font = font;
       const items = marks.map(({ kind, category, box, text, refs }, i) => {
         const [l, t, r, b] = box.map((v, i) => v * (i % 2 ? h : w));
@@ -1122,6 +1236,7 @@
         }
         return false;
       });
+      pixels = null; // Layout is complete; pointer handlers need no raw RGBA copy.
       const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
       canvas.height = inline ? h : expandedHeight;
       if (inline) for (const item of items) {
@@ -1134,6 +1249,7 @@
       let popoverMark;
       const palette = dark ? darkAnnotationColors : annotationColors;
       const render = () => {
+        if (!canvas.width) return;
         ctx.fillStyle = dark ? '#212739' : '#fff'; ctx.fillRect(0, 0, w, canvas.height);
         ctx.drawImage(background, 0, 0);
         ctx.font = font;
@@ -1173,6 +1289,10 @@
           ctx.fillStyle = active === item && !dark ? background : ink; ctx.fillText(name, x + 4 * unit, y + h / 2, w - 8 * unit);
         }
       };
+      if (inline) manageReviewPixels(canvas, background, blob, bitmap => {
+        paintBackground(bitmap);
+        render();
+      });
       if (inline) canvas.mantaHighlight = item => { if (linked !== item) { linked = item; render(); } };
       if (inline) {
         canvas.mantaPopoverHighlight = item => { if (popoverMark !== item) { popoverMark = item; render(); } };
@@ -1261,6 +1381,7 @@
         canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = canvas.onpointerleave = canvas.onpointercancel = canvas.onlostpointercapture = null;
         if (canvas.style) canvas.style.cursor = '';
         ui.annotationRefs?.replaceChildren();
+        canvas.width = 0;
         image.close();
         releaseReview = undefined;
       };
@@ -1518,8 +1639,9 @@
           if (key === liveKey && liveCanvas?.isConnected) return;
           liveBusy = true;
           void drawAnnotationPreview(pageBlob, partial.marks, sourceUrl, captureId, canvas => {
-            if (inlineLoading !== loading || !loading.shell.isConnected) return;
+            if (inlineLoading !== loading || !loading.shell.isConnected) return canvas.mantaRelease?.();
             canvas.style.cssText = 'display:block;width:100%;height:auto;margin-top:.75rem;border-radius:6px';
+            liveCanvas?.mantaRelease?.();
             liveCanvas?.remove();
             loading.shimmer.hidden = true;
             loading.shell.append(canvas);
@@ -1938,7 +2060,7 @@
     <div class="wrap">
       <div class="drawer" id="drawer">
         <div class="title">
-          <span>SupernoteGPT Relay v2.13.0</span>
+          <span>SupernoteGPT Relay v2.13.1</span>
         </div>
         <div class="status" id="statusText" role="status">Not configured</div>
         <label>Cloudflare Relay URL</label>
